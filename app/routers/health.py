@@ -19,6 +19,7 @@ async def root_info(request: Request) -> dict[str, str]:
         "version": "0.2.0",
         "docs": "/docs",
         "health": "/health",
+        "widget_embed": "/widget/embed.js",
     }
 
 

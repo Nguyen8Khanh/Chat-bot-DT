@@ -115,6 +115,7 @@ class Settings(BaseSettings):
     llm_pricing_json: str = ""
     max_request_bytes: int = 1_048_576
     team_rate_limit_per_minute: int = 120
+    widget_visitor_rate_limit_per_minute: int = 30
 
     openai_base_url: str = ""
     openai_api_key: str = ""

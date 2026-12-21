@@ -48,6 +48,7 @@ The service supports both **Groq** (`LLM_PROVIDER=groq`, default) and any **Open
 | `GOOGLE_CREDENTIALS_JSON` | `""` | Raw or base64-encoded Google Service Account JSON for cloud deployments (Render) |
 | `CHAT_HISTORY_LIMIT` / `CHAT_HISTORY_TTL_HOURS` | `10` / `6.0` | Max recent messages & active context window (hours) passed to LLM |
 | `CORS_ORIGINS` | `*` | Comma-separated allowed CORS origins |
+| `WIDGET_VISITOR_RATE_LIMIT_PER_MINUTE` | `30` | Max `/v1/widget/chat` requests per minute per `(widget_key, client_ip)` |
 | `MESSENGER_APP_SECRET` | `""` | Meta App Secret for `X-Hub-Signature-256` webhook verification |
 
 ---
@@ -92,7 +93,115 @@ Supported `item_type` values: `prompt`, `document`, `faq`, `policy`.
 
 ---
 
-## 6. Google Sheets Order Integration / Ghi đơn hàng vào Google Sheet
+## 6. Web Popup Chat Widget (`/widget/embed.js`)
+
+Embed a Shadow DOM floating chat popup onto any website with a single `<script>` tag (zero external CSS/JS dependencies, mobile responsive, conversation persistence in `localStorage`, quick replies, markdown links, and escalation support contacts).
+
+> [!NOTE]
+> No demo HTML page is bundled on the server. To test locally, create any local `.html` file containing the `<script>` tag below (or paste it into your target site / browser console) pointing at your running server.
+
+### Single-Line Embed Snippets
+
+**Production mode (recommended — team-scoped `widget_key` + origin allowlist):**
+
+```html
+<script src="https://your-api-domain.com/widget/embed.js" data-widget-key="wgt_your_public_widget_key" defer></script>
+```
+
+**Quick `dtfood` default mode (when `REQUIRE_AUTH_FOR_CHAT=false`):**
+
+```html
+<script src="http://localhost:8000/widget/embed.js" defer></script>
+```
+
+*(You may also pass `data-widget-key="default"` explicitly.)*
+
+### Supported `data-*` Attributes
+
+Config precedence is: `DEFAULTS` -> `GET /v1/widget/config` -> `window.DTChatWidgetConfig` -> `data-*` script attributes.
+
+| Attribute | Description | Default |
+| --- | --- | --- |
+| `data-widget-key` | Public `wgt_...` key (or `"default"` / omitted for `DEFAULT_TEAM_ID`) | `""` |
+| `data-api-base` | Override API base URL (auto-detected from the script `src` origin) | Script origin |
+| `data-title` | Header title | `"Siêu Thị DT"` |
+| `data-subtitle` | Header subtitle | `"Trợ lý AI hỗ trợ 24/7"` |
+| `data-primary-color` | 6-digit hex accent color (`#RRGGBB`) | `"#0F766E"` |
+| `data-position` | Launcher position: `bottom-right` or `bottom-left` | `"bottom-right"` |
+| `data-avatar-url` | Optional `http://` or `https://` avatar image URL | `""` |
+| `data-welcome-message` | Initial greeting bubble shown when opening a fresh chat | Team/system greeting |
+| `data-teaser-text` | Teaser tooltip next to launcher (set `""` to disable) | `"Cần tư vấn sản phẩm? Nhắn em ngay nhé!"` |
+| `data-placeholder` | Composer input placeholder | `"Nhập câu hỏi của bạn..."` |
+| `data-open` | Auto-open popup on load (`"true"` / `"false"`) | `"false"` |
+| `data-show-sources` | Show RAG source chips under assistant replies (`"true"` / `"false"`) | `"false"` |
+
+### `window.DTChatWidget` JavaScript API
+
+| Method / Property | Description |
+| --- | --- |
+| `DTChatWidget.open()` | Open the chat popup window |
+| `DTChatWidget.close()` | Close the chat popup window |
+| `DTChatWidget.toggle()` | Toggle open/closed state |
+| `DTChatWidget.reset()` | Clear saved widget conversation ID and start a fresh session |
+| `DTChatWidget.send(text)` | Open the widget if closed and send a message programmatically (returns a `Promise`) |
+| `DTChatWidget.isOpen()` | Return `true` if the popup is currently open, else `false` |
+| `DTChatWidget.destroy()` | Unmount the widget DOM and clean up listeners |
+| `DTChatWidget.version` | Widget script version string (`"1.0.0"`) |
+
+### Widget Management API (`/v1/widgets`)
+
+All `/v1/widgets*` endpoints require a team API key (`Authorization: Bearer <app_api_key>` or `X-API-Key: <app_api_key>`).
+
+```bash
+# 1. Create a widget (returns id and public widget_key starting with wgt_)
+curl -X POST http://localhost:8000/v1/widgets \
+  -H "Authorization: Bearer dtfood-app-key-2026" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Main Storefront",
+    "allowed_origins": ["https://shop.vn", "https://*.shop.vn"],
+    "title": "Siêu Thị DT",
+    "primary_color": "#0F766E",
+    "position": "bottom-right",
+    "quick_replies": ["Tư vấn sản phẩm nổi bật", "Phí giao hàng"],
+    "support_contacts": {
+      "hotline": "0909123456",
+      "zalo_url": "https://zalo.me/dtfood"
+    }
+  }'
+
+# 2. List team widgets
+curl http://localhost:8000/v1/widgets \
+  -H "Authorization: Bearer dtfood-app-key-2026"
+
+# 3. Get one widget by ID
+curl http://localhost:8000/v1/widgets/<widget_id> \
+  -H "Authorization: Bearer dtfood-app-key-2026"
+
+# 4. Partial update
+curl -X PUT http://localhost:8000/v1/widgets/<widget_id> \
+  -H "Authorization: Bearer dtfood-app-key-2026" \
+  -H "Content-Type: application/json" \
+  -d '{"primary_color": "#1D4ED8", "is_active": true}'
+
+# 5. Rotate public widget_key (immediately invalidates the old wgt_ key)
+curl -X POST http://localhost:8000/v1/widgets/<widget_id>/rotate-key \
+  -H "Authorization: Bearer dtfood-app-key-2026"
+
+# 6. Delete a widget
+curl -X DELETE http://localhost:8000/v1/widgets/<widget_id> \
+  -H "Authorization: Bearer dtfood-app-key-2026"
+```
+
+### Security Guidance
+
+- **Keep `APP_API_KEYS` secret; `widget_key` is public**: Never put an `APP_API_KEYS` secret in HTML or frontend JavaScript. A `widget_key` (`wgt_...`) is designed to be embedded in client HTML and is strictly isolated — it can only call `/v1/widget/config`, `/v1/widget/chat`, and `/v1/widget/conversations/{id}`, and is rejected (`403`) on `/v1/knowledge`, `/v1/orders`, `/v1/metrics`, `/v1/auth/keys`, and `/v1/widgets`.
+- **Configure `allowed_origins`**: For production widgets, set `allowed_origins` to exact origins (`"https://shop.vn"`) or subdomain wildcards (`"https://*.shop.vn"`). Leave empty (`[]`) or `["*"]` only for development or open embeds.
+- **Public config sanitization & rate limits**: `GET /v1/widget/config` never exposes `team_id`, `id`, or `allowed_origins`, and `POST /v1/widget/chat` enforces per-visitor rate limiting (`WIDGET_VISITOR_RATE_LIMIT_PER_MINUTE=30`).
+
+---
+
+## 7. Google Sheets Order Integration / Ghi đơn hàng vào Google Sheet
 
 1. Copy `credentials.json.example` to `credentials.json` and replace its placeholder fields with your real **Google Cloud Service Account JSON key** (from a project with **Google Sheets API** enabled).
 2. Share the target Google Sheet (`GOOGLE_SHEET_ID`) as **Editor** with the `client_email` inside `credentials.json`.
@@ -102,7 +211,7 @@ Supported `item_type` values: `prompt`, `document`, `faq`, `policy`.
 
 ---
 
-## 7. Local Development / Chạy cục bộ
+## 8. Local Development / Chạy cục bộ
 
 Prerequisites: Python `>=3.12` and [`uv`](https://docs.astral.sh/uv/).
 
@@ -124,7 +233,7 @@ Interactive Swagger docs: `http://localhost:8000/docs`
 
 ---
 
-## 8. Docker Compose & Cloudflare Tunnel
+## 9. Docker Compose & Cloudflare Tunnel
 
 ```bash
 # Build and start API + Cloudflare Quick Tunnel
@@ -141,7 +250,7 @@ Persistent SQLite DB and per-team vector indices (`index.json`) are stored in th
 
 ---
 
-## 9. Render Deployment (Free Tier / Docker)
+## 10. Render Deployment (Free Tier / Docker)
 
 The repository is pre-configured for **Render Free Tier (512 MB RAM)** using lightweight HTTP API embeddings and a pure-Python cosine vector store + Okapi BM25.
 

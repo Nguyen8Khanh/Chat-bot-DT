@@ -18,3 +18,13 @@ credentials.json
 storage/
 faiss_index/
 /data/
+
+# Documentation, reports & test/evaluation folders
+docs/
+reports/
+evaluation/
+integration/
+stress/
+unit/
+BAO_CAO_TONG_KET_DU_AN.md
+BAO_CAO_FINAL_AUDIT_DT_FOOD.md

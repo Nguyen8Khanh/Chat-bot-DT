@@ -413,6 +413,41 @@ def _migration_006_orders_draft_order_id(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_007_widget_configs(conn: sqlite3.Connection) -> None:
+    """Create embeddable web widget configurations table and indexes."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS widget_configs (
+            id TEXT PRIMARY KEY,
+            team_id TEXT NOT NULL,
+            widget_key TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL DEFAULT 'Default Widget',
+            is_active INTEGER NOT NULL DEFAULT 1,
+            allowed_origins_json TEXT NOT NULL DEFAULT '[]',
+            title TEXT NOT NULL DEFAULT 'Siêu Thị DT',
+            subtitle TEXT NOT NULL DEFAULT 'Trợ lý AI hỗ trợ 24/7',
+            primary_color TEXT NOT NULL DEFAULT '#0F766E',
+            position TEXT NOT NULL DEFAULT 'bottom-right',
+            avatar_url TEXT NOT NULL DEFAULT '',
+            welcome_message TEXT NOT NULL DEFAULT '',
+            teaser_text TEXT NOT NULL DEFAULT 'Cần tư vấn sản phẩm? Nhắn em ngay nhé!',
+            placeholder TEXT NOT NULL DEFAULT 'Nhập câu hỏi của bạn...',
+            quick_replies_json TEXT NOT NULL DEFAULT '[]',
+            support_contacts_json TEXT NOT NULL DEFAULT '{}',
+            show_sources INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_widget_configs_team_created
+            ON widget_configs (team_id, created_at);
+
+        CREATE INDEX IF NOT EXISTS idx_widget_configs_key
+            ON widget_configs (widget_key);
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, str, Callable[[sqlite3.Connection], None]]] = [
     ("001", "initial_enterprise_tables", _migration_001_enterprise_tables),
     ("002", "consultation_knowledge_tables", _migration_002_consultation_knowledge_tables),
@@ -420,6 +455,7 @@ MIGRATIONS: list[tuple[str, str, Callable[[sqlite3.Connection], None]]] = [
     ("004", "handoff_requests", _migration_004_handoff_requests),
     ("005", "tool_execution_lease", _migration_005_tool_execution_lease),
     ("006", "orders_draft_order_id", _migration_006_orders_draft_order_id),
+    ("007", "widget_configs", _migration_007_widget_configs),
 ]
 
 

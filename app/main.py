@@ -16,7 +16,7 @@ from app.config import Settings, get_settings
 from app.core.logging import install_log_masking
 from app.core.security import TeamRateLimiter
 from app.db import Database
-from app.routers import chat_router, health_router, knowledge_router, ops_router
+from app.routers import chat_router, health_router, knowledge_router, ops_router, widget_router
 from app.services.backup_service import BackupService
 from app.services.cache import SemanticAnswerCache
 from app.services.chat_service import ChatService
@@ -37,6 +37,7 @@ from app.services.orders.order_outbox import OrderOutboxWorker
 from app.services.orders.order_service import OrderService
 from app.services.queue import MessengerDispatcher, MessengerQueueStore, MessengerQueueWorker
 from app.services.rag_service import RAGService
+from app.services.widget_service import WidgetService, WidgetVisitorRateLimiter
 
 
 logger = logging.getLogger(__name__)
@@ -113,6 +114,10 @@ def create_app(
     install_log_masking()
     rate_limiter = TeamRateLimiter(
         max_requests=resolved_settings.team_rate_limit_per_minute,
+        window_seconds=60.0,
+    )
+    widget_visitor_rate_limiter = WidgetVisitorRateLimiter(
+        max_requests=resolved_settings.widget_visitor_rate_limit_per_minute,
         window_seconds=60.0,
     )
 
@@ -201,6 +206,7 @@ def create_app(
         )
         decision_engine = ResponseDecisionEngine(catalog=knowledge_catalog)
         handoff_service = HandoffService(db=db)
+        widget_service = WidgetService(db=db, settings=resolved_settings)
 
         chat_service = ChatService(
             db=db,
@@ -255,6 +261,8 @@ def create_app(
         fastapi_app.state.backup_service = backup_service
         fastapi_app.state.semantic_cache = semantic_cache
         fastapi_app.state.rate_limiter = rate_limiter
+        fastapi_app.state.widget_service = widget_service
+        fastapi_app.state.widget_visitor_rate_limiter = widget_visitor_rate_limiter
         fastapi_app.state.chat_service = chat_service
         fastapi_app.state.messenger_queue_store = messenger_queue_store
         fastapi_app.state.messenger_queue_worker = messenger_queue_worker
@@ -348,12 +356,26 @@ def create_app(
                 return JSONResponse(status_code=413, content={"detail": "Request payload too large"})
 
         if request.url.path.startswith("/v1/"):
-            token, header_present = _extract_token(request)
-            rate_team = (
-                _lookup_team_with_db(request, token, resolved_settings)
-                if (header_present and token)
-                else resolved_settings.default_team_id
-            )
+            if request.url.path.startswith("/v1/widget/"):
+                widget_key = (
+                    request.headers.get("X-Widget-Key")
+                    or request.query_params.get("widget_key")
+                    or ""
+                ).strip()
+                widget_service = getattr(request.app.state, "widget_service", None)
+                resolved_team = (
+                    widget_service.lookup_team_by_widget_key(widget_key)
+                    if (widget_service is not None and widget_key and widget_key != "default")
+                    else None
+                )
+                rate_team = resolved_team or resolved_settings.default_team_id
+            else:
+                token, header_present = _extract_token(request)
+                rate_team = (
+                    _lookup_team_with_db(request, token, resolved_settings)
+                    if (header_present and token)
+                    else resolved_settings.default_team_id
+                )
             if rate_team and not rate_limiter.allow(rate_team):
                 return JSONResponse(status_code=429, content={"detail": "Team rate limit exceeded"})
 
@@ -363,6 +385,7 @@ def create_app(
     fastapi_app.include_router(knowledge_router)
     fastapi_app.include_router(chat_router)
     fastapi_app.include_router(ops_router)
+    fastapi_app.include_router(widget_router)
 
     if resolved_settings.enable_messenger:
         fastapi_app.include_router(
