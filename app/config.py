@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -125,6 +126,87 @@ class Settings(BaseSettings):
     google_credentials_json: str = ""
     google_support_sheet_name: str = "Cần hỗ trợ"
     escalation_cooldown_minutes: int = 30
+
+    keepalive_enabled: str = "auto"
+    keepalive_url: str = ""
+    keepalive_path: str = "/health"
+    keepalive_interval_seconds: int = 600
+    keepalive_timeout_seconds: float = 10.0
+    keepalive_retry_delay_seconds: float = 3.0
+    render_external_url: str = ""
+
+    @field_validator("keepalive_enabled", mode="before")
+    @classmethod
+    def normalize_keepalive_enabled(cls, value: object) -> str:
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        normalized = "" if value is None else str(value).strip().lower()
+        if normalized in {"true", "1", "yes", "on"}:
+            return "true"
+        if normalized in {"false", "0", "no", "off"}:
+            return "false"
+        if normalized in {"", "auto"}:
+            return "auto"
+        raise ValueError(
+            f"Invalid KEEPALIVE_ENABLED value {value!r}; expected auto, true, or false."
+        )
+
+    @field_validator("keepalive_interval_seconds")
+    @classmethod
+    def validate_keepalive_interval_seconds(cls, value: int) -> int:
+        if value < 30:
+            raise ValueError("KEEPALIVE_INTERVAL_SECONDS must be >= 30.")
+        return value
+
+    @field_validator("keepalive_timeout_seconds")
+    @classmethod
+    def validate_keepalive_timeout_seconds(cls, value: float) -> float:
+        if value <= 0:
+            raise ValueError("KEEPALIVE_TIMEOUT_SECONDS must be > 0.")
+        return value
+
+    @field_validator("keepalive_retry_delay_seconds")
+    @classmethod
+    def validate_keepalive_retry_delay_seconds(cls, value: float) -> float:
+        if value < 0:
+            raise ValueError("KEEPALIVE_RETRY_DELAY_SECONDS must be >= 0.")
+        return value
+
+    def resolved_keepalive_url(self) -> str:
+        """Return the effective keep-alive target URL without double-appending the health path."""
+        base = self.keepalive_url.strip() or self.render_external_url.strip()
+        if not base:
+            return ""
+        parsed = urlsplit(base)
+        if parsed.path in ("", "/"):
+            path = (self.keepalive_path or "/health").strip() or "/health"
+            if not path.startswith("/"):
+                path = f"/{path}"
+            if parsed.query or parsed.fragment:
+                return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, parsed.fragment))
+            return f"{base.rstrip('/')}{path}"
+        return base
+
+    def should_enable_keepalive(self) -> bool:
+        """Return True when the in-app keep-alive worker should run."""
+        if self.app_env.strip().lower() == "test":
+            return False
+        if self.keepalive_enabled == "false":
+            return False
+        url = self.resolved_keepalive_url()
+        if not url:
+            return False
+        parsed = urlsplit(url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            return False
+        if self.keepalive_enabled == "auto" and parsed.hostname.lower() in {
+            "localhost",
+            "127.0.0.1",
+            "0.0.0.0",
+            "::1",
+        }:
+            return False
+        return True
 
     @field_validator("embedding_provider")
     @classmethod

@@ -45,6 +45,9 @@ The service supports both **Groq** (`LLM_PROVIDER=groq`, default) and any **Open
 | `EMBEDDING_TIMEOUT_SECONDS` | `20.0` | HTTP timeout (seconds) for remote embedding API requests |
 | `HF_TOKEN` | `""` | HuggingFace Inference token when `EMBEDDING_PROVIDER=huggingface` |
 | `WARMUP_ON_STARTUP` | `true` | Preload default team BM25 corpus and existing `index.json` from disk on boot (no remote calls) |
+| `KEEPALIVE_ENABLED` | `auto` | In-app self-ping mode: `auto` (on for non-localhost URLs, off when `APP_ENV=test`), `true`, or `false` |
+| `KEEPALIVE_URL` | `""` | Optional target URL override for keep-alive pings (defaults to Render's `RENDER_EXTERNAL_URL`) |
+| `KEEPALIVE_INTERVAL_SECONDS` | `600` | Interval in seconds between in-app keep-alive pings (10 minutes; minimum `30`) |
 | `GOOGLE_CREDENTIALS_JSON` | `""` | Raw or base64-encoded Google Service Account JSON for cloud deployments (Render) |
 | `CHAT_HISTORY_LIMIT` / `CHAT_HISTORY_TTL_HOURS` | `10` / `6.0` | Max recent messages & active context window (hours) passed to LLM |
 | `CORS_ORIGINS` | `*` | Comma-separated allowed CORS origins |
@@ -264,6 +267,15 @@ The repository is pre-configured for **Render Free Tier (512 MB RAM)** using lig
 
 ### Option B — Manual Docker Web Service
 Create a **Web Service** with **Runtime: Docker**, **Instance Type: Free**, **Health Check Path: `/health`**, and configure the same environment variables above.
+
+### Keep-Alive (Preventing 15-Minute Free Tier Spin-Down)
+- **Dual keep-alive**:
+  - **In-app 10-minute self-pinger**: Enabled automatically on Render (`KEEPALIVE_ENABLED=auto`, `KEEPALIVE_INTERVAL_SECONDS=600`) whenever Render injects `RENDER_EXTERNAL_URL` (or you set `KEEPALIVE_URL`). It pings `KEEPALIVE_PATH` (`/health`) after the first interval so startup is never blocked, logs each successful ping at `INFO` level, and exposes non-sensitive worker stats under `checks.keepalive` on `/health/ready` (alongside `checks.workers.keepalive_running`).
+  - **External 5-minute Cloudflare Worker Cron Trigger**: `workers/keepalive/` deploys the `chat-bot-dt-keepalive` Worker on a `*/5 * * * *` cron schedule to wake and keep the Render service warm independently of the in-app loop.
+- **Worker endpoints & manual check**:
+  - `GET /status` (or `GET /`): returns the worker metadata, configured `target_url`, cron `schedule` (`*/5 * * * *`), and available endpoints.
+  - `GET /ping` or `POST /ping`: triggers an immediate keep-alive GET to the target URL with retry and returns HTTP `200` on success (`502` on failure) with ping diagnostics.
+- **Important caveat**: Keep-alive prevents 15-minute idle spin-down (and fits within Render's 750 free hours/month for 1 web service), but Render may still periodically restart or redeploy free containers — its ephemeral disk still resets `/app/storage` on restart/redeploy.
 
 ### Render Runtime Notes
 - **Automatic `$PORT` binding**: Render injects `PORT` (typically `10000`). The `Dockerfile` starts Uvicorn via `sh -c "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips '*'"`, so both Render (`$PORT`) and local Docker (`8000`) work out of the box.
