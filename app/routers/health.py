@@ -7,10 +7,16 @@ from typing import Any
 
 from fastapi import APIRouter, Request, Response
 
-router = APIRouter(tags=["Health"])
+from app.services.integrations.google_sheet import get_google_sheet_credentials_status
+
+router = APIRouter(tags=["Sức khỏe hệ thống"])
 
 
-@router.get("/")
+@router.get(
+    "/",
+    summary="Thông tin tổng quan API",
+    description="Trả về tên ứng dụng, phiên bản hiện tại cùng đường dẫn tới tài liệu API, health check và script nhúng widget.",
+)
 async def root_info(request: Request) -> dict[str, str]:
     settings = getattr(request.app.state, "settings", None)
     app_name = settings.app_name if settings is not None else "DT Chatbot API"
@@ -23,13 +29,22 @@ async def root_info(request: Request) -> dict[str, str]:
     }
 
 
-@router.api_route("/health", methods=["GET", "HEAD"])
+@router.api_route(
+    "/health",
+    methods=["GET", "HEAD"],
+    summary="Kiểm tra trạng thái sống (liveness)",
+    description="Xác nhận tiến trình FastAPI đang hoạt động và phản hồi bình thường.",
+)
 async def health_check() -> dict[str, str]:
     """Liveness check: confirms the FastAPI process is responsive."""
     return {"status": "ok"}
 
 
-@router.get("/health/ready")
+@router.get(
+    "/health/ready",
+    summary="Kiểm tra mức độ sẵn sàng (readiness)",
+    description="Kiểm tra kết nối SQLite, thư mục FAISS, trạng thái warm-up khởi động và các worker nền mà không gọi API trả phí.",
+)
 def readiness_check(request: Request, response: Response) -> dict[str, Any]:
     """Readiness check: verifies SQLite, FAISS directory, and workers without calling paid APIs."""
     checks: dict[str, Any] = {}
@@ -56,6 +71,7 @@ def readiness_check(request: Request, response: Response) -> dict[str, Any]:
     if settings is not None:
         faiss_path = Path(settings.faiss_dir)
         checks["faiss_storage"] = {"ready": faiss_path.exists() or faiss_path.parent.exists()}
+        checks["litestream"] = settings.litestream_status()
     else:
         checks["faiss_storage"] = {"ready": False}
         ready = False
@@ -97,7 +113,11 @@ def readiness_check(request: Request, response: Response) -> dict[str, Any]:
     return {"status": "ready" if ready else "not_ready", "checks": checks}
 
 
-@router.get("/health/providers")
+@router.get(
+    "/health/providers",
+    summary="Trạng thái nhà cung cấp AI & tích hợp",
+    description="Trả về thông tin cấu hình không nhạy cảm của LLM, embedding, kiểm tra địa chỉ và kênh đồng bộ đơn hàng (Google Sheet / Webhook).",
+)
 def providers_health(request: Request) -> dict[str, Any]:
     """Return non-sensitive provider configuration & circuit status without calling external APIs."""
     settings = getattr(request.app.state, "settings", None)
@@ -116,12 +136,15 @@ def providers_health(request: Request) -> dict[str, Any]:
     if chat_service is not None and getattr(chat_service, "_cached_router", None) is not None:
         circuit_status = chat_service._cached_router.circuit_status()
 
+    sheet_cred_status = get_google_sheet_credentials_status(settings)
+
     return {
         "providers": {
             "llm": {
                 "provider": settings.llm_provider,
                 "model": llm_model,
                 "configured": llm_configured,
+                "tool_calling_enabled": settings.llm_use_tool_calling,
                 "fallback_enabled": settings.llm_fallback_enabled,
                 "circuit_breakers": circuit_status,
             },
@@ -149,6 +172,10 @@ def providers_health(request: Request) -> dict[str, Any]:
                 "provider": settings.order_sink_provider,
                 "sync_enabled": settings.order_sync_enabled,
                 "google_sheet_enabled": settings.enable_google_sheet,
+                "google_sheet_id_configured": sheet_cred_status["sheet_id_configured"],
+                "google_credentials_configured": sheet_cred_status["configured"],
+                "google_credentials_source": sheet_cred_status["source"],
+                "google_credentials_error": sheet_cred_status["error"],
                 "webhook_configured": bool(settings.order_webhook_url.strip()),
             },
         }

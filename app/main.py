@@ -16,7 +16,14 @@ from app.config import Settings, get_settings
 from app.core.logging import install_log_masking
 from app.core.security import TeamRateLimiter
 from app.db import Database
-from app.routers import chat_router, health_router, knowledge_router, ops_router, widget_router
+from app.routers import (
+    chat_router,
+    docs_router,
+    health_router,
+    knowledge_router,
+    ops_router,
+    widget_router,
+)
 from app.services.backup_service import BackupService
 from app.services.cache import SemanticAnswerCache
 from app.services.chat_service import ChatService
@@ -39,6 +46,42 @@ from app.services.orders.order_service import OrderService
 from app.services.queue import MessengerDispatcher, MessengerQueueStore, MessengerQueueWorker
 from app.services.rag_service import RAGService
 from app.services.widget_service import WidgetService, WidgetVisitorRateLimiter
+
+
+OPENAPI_TAGS: list[dict[str, str]] = [
+    {
+        "name": "Sức khỏe hệ thống",
+        "description": "Kiểm tra trạng thái sống, mức độ sẵn sàng và cấu hình nhà cung cấp AI.",
+    },
+    {
+        "name": "Chat & Hội thoại",
+        "description": "Gửi tin nhắn tư vấn tới Chatbot AI và tra cứu lịch sử hội thoại.",
+    },
+    {
+        "name": "Kiến thức RAG",
+        "description": "Quản lý tài liệu, FAQ, chính sách, prompt và đồng bộ chỉ mục tìm kiếm RAG.",
+    },
+    {
+        "name": "Đơn hàng",
+        "description": "Xem danh sách đơn hàng từ chatbot và gửi lại sự kiện đồng bộ bị lỗi.",
+    },
+    {
+        "name": "Handoff nhân viên",
+        "description": "Quản lý yêu cầu chuyển tiếp nhân viên tư vấn, tiếp nhận, phản hồi và đóng phiên hỗ trợ.",
+    },
+    {
+        "name": "Quản lý Widget",
+        "description": "Cấu hình widget chat nhúng website, xoay widget key và API công khai cho trình duyệt.",
+    },
+    {
+        "name": "API Keys & Vận hành",
+        "description": "Quản lý API key theo team, xem chỉ số vận hành (metrics) và trạng thái hàng đợi.",
+    },
+    {
+        "name": "Messenger Webhook",
+        "description": "Xác minh và tiếp nhận tin nhắn webhook từ Facebook Messenger.",
+    },
+]
 
 
 logger = logging.getLogger(__name__)
@@ -160,6 +203,7 @@ def create_app(
             order_sinks["google_sheet"] = GoogleSheetOrderSink(
                 sheet_id=resolved_settings.google_sheet_id,
                 credentials_path=resolved_settings.google_credentials_path,
+                credentials_json=resolved_settings.google_credentials_json,
             )
         if resolved_settings.order_webhook_url.strip():
             order_sinks["webhook"] = WebhookOrderSink(
@@ -355,6 +399,12 @@ def create_app(
     fastapi_app = FastAPI(
         title=resolved_settings.app_name,
         version="0.2.0",
+        description=(
+            "Giao diện quản lý và kiểm thử API thân thiện cho hệ thống Chatbot AI đa nhóm "
+            "(RAG, Đơn hàng, Handoff nhân viên và Widget nhúng)."
+        ),
+        openapi_tags=OPENAPI_TAGS,
+        docs_url=None,
         lifespan=lifespan,
     )
     fastapi_app.state.settings = resolved_settings
@@ -404,6 +454,7 @@ def create_app(
 
         return await call_next(request)
 
+    fastapi_app.include_router(docs_router)
     fastapi_app.include_router(health_router)
     fastapi_app.include_router(knowledge_router)
     fastapi_app.include_router(chat_router)

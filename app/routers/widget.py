@@ -24,7 +24,7 @@ from app.schemas import (
 from app.services.chat_service import ChatService
 from app.services.widget_service import WidgetService, WidgetVisitorRateLimiter
 
-router = APIRouter(tags=["Widget"])
+router = APIRouter(tags=["Quản lý Widget"])
 
 WIDGET_JS_PATH = Path(__file__).resolve().parent.parent / "static" / "widget.js"
 
@@ -59,7 +59,12 @@ def _resolve_public_widget_from_request(
     )
 
 
-@router.get("/v1/widgets", response_model=WidgetConfigListResponse)
+@router.get(
+    "/v1/widgets",
+    response_model=WidgetConfigListResponse,
+    summary="[Quản trị] Danh sách cấu hình widget",
+    description="API quản trị (yêu cầu API key của team): liệt kê tất cả widget chat nhúng website thuộc team.",
+)
 def list_widgets(
     request: Request,
     team: TeamContext = Depends(require_team_auth),
@@ -72,6 +77,8 @@ def list_widgets(
     "/v1/widgets",
     response_model=WidgetConfigResponse,
     status_code=status.HTTP_201_CREATED,
+    summary="[Quản trị] Tạo widget chat mới",
+    description="API quản trị (yêu cầu API key của team): khởi tạo cấu hình widget chat nhúng website kèm widget key và danh sách domain được phép.",
 )
 def create_widget(
     payload: WidgetCreate,
@@ -82,7 +89,12 @@ def create_widget(
     return service.create_widget(team.team_id, payload)
 
 
-@router.get("/v1/widgets/{widget_id}", response_model=WidgetConfigResponse)
+@router.get(
+    "/v1/widgets/{widget_id}",
+    response_model=WidgetConfigResponse,
+    summary="[Quản trị] Xem chi tiết widget",
+    description="API quản trị (yêu cầu API key của team): lấy cấu hình đầy đủ và widget key của một widget theo `widget_id`.",
+)
 def get_widget(
     widget_id: str,
     request: Request,
@@ -95,7 +107,12 @@ def get_widget(
     return item
 
 
-@router.put("/v1/widgets/{widget_id}", response_model=WidgetConfigResponse)
+@router.put(
+    "/v1/widgets/{widget_id}",
+    response_model=WidgetConfigResponse,
+    summary="[Quản trị] Cập nhật cấu hình widget",
+    description="API quản trị (yêu cầu API key của team): cập nhật giao diện, màu sắc, domain cho phép, lời chào và kênh liên hệ hỗ trợ của widget.",
+)
 def update_widget(
     widget_id: str,
     payload: WidgetUpdate,
@@ -109,7 +126,12 @@ def update_widget(
     return item
 
 
-@router.delete("/v1/widgets/{widget_id}", response_model=DeleteResponse)
+@router.delete(
+    "/v1/widgets/{widget_id}",
+    response_model=DeleteResponse,
+    summary="[Quản trị] Xóa widget",
+    description="API quản trị (yêu cầu API key của team): xóa cấu hình widget theo `widget_id`.",
+)
 def delete_widget(
     widget_id: str,
     request: Request,
@@ -122,7 +144,12 @@ def delete_widget(
     return DeleteResponse(deleted=True, id=widget_id)
 
 
-@router.post("/v1/widgets/{widget_id}/rotate-key", response_model=WidgetConfigResponse)
+@router.post(
+    "/v1/widgets/{widget_id}/rotate-key",
+    response_model=WidgetConfigResponse,
+    summary="[Quản trị] Xoay widget key",
+    description="API quản trị (yêu cầu API key của team): tạo `widget_key` mới cho widget và vô hiệu hóa key cũ.",
+)
 def rotate_widget_key(
     widget_id: str,
     request: Request,
@@ -135,7 +162,12 @@ def rotate_widget_key(
     return item
 
 
-@router.get("/v1/widget/config", response_model=PublicWidgetConfigResponse)
+@router.get(
+    "/v1/widget/config",
+    response_model=PublicWidgetConfigResponse,
+    summary="[Công khai] Lấy cấu hình hiển thị widget",
+    description="API công khai cho trình duyệt: trả về cấu hình giao diện đã lọc an toàn theo `X-Widget-Key` (hoặc query `widget_key`) và kiểm tra Origin.",
+)
 def get_public_widget_config(
     request: Request,
     widget_key: str | None = Query(default=None),
@@ -144,7 +176,12 @@ def get_public_widget_config(
     return PublicWidgetConfigResponse(**config_dict)
 
 
-@router.post("/v1/widget/chat", response_model=ChatResponse)
+@router.post(
+    "/v1/widget/chat",
+    response_model=ChatResponse,
+    summary="[Công khai] Gửi tin nhắn từ widget trình duyệt",
+    description="API công khai cho trình duyệt: gửi câu hỏi của khách truy cập website tới Chatbot AI theo `X-Widget-Key`, có giới hạn tần suất theo IP.",
+)
 def public_widget_chat(
     payload: ChatRequest,
     request: Request,
@@ -175,6 +212,8 @@ def public_widget_chat(
 @router.get(
     "/v1/widget/conversations/{conversation_id}",
     response_model=ConversationHistoryResponse,
+    summary="[Công khai] Lịch sử chat trên widget",
+    description="API công khai cho trình duyệt: lấy lại lịch sử tin nhắn của khách truy cập theo `conversation_id`, `user_id` và `X-Widget-Key`.",
 )
 def get_public_widget_conversation_history(
     conversation_id: str,
@@ -207,7 +246,11 @@ def get_public_widget_conversation_history(
     )
 
 
-@router.get("/widget/embed.js")
+@router.get(
+    "/widget/embed.js",
+    summary="[Công khai] Tải script nhúng widget",
+    description="API công khai cho trình duyệt: trả về tệp JavaScript Shadow DOM độc lập để nhúng chatbot vào website bất kỳ.",
+)
 def get_widget_embed_js(request: Request) -> Response:
     """Serve the standalone Shadow DOM embeddable widget script."""
     if not WIDGET_JS_PATH.is_file():

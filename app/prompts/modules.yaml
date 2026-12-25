@@ -1,0 +1,215 @@
+modules:
+  promo_pricing:
+    accented_keywords:
+      - "khuyến mãi"
+      - "ưu đãi"
+      - "giảm giá"
+      - "tặng"
+      - "quà tặng"
+      - "tặng kèm"
+      - "báo giá"
+      - "giá lẻ"
+      - "giá thùng"
+      - "giá bao nhiêu"
+    ascii_keywords:
+      - "khuyen mai"
+      - "uu dai"
+      - "giam gia"
+      - "ctkm"
+      - "bao nhieu"
+      - "bao gia"
+      - "gia le"
+      - "gia thung"
+      - "gia ban le"
+      - "qua tang"
+      - "tang kem"
+      - "chua vat"
+      - "tich luy"
+      - "barcode"
+      - "ma vach"
+      - "2027"
+    content: |
+      # MODULE: KHUYẾN MÃI & GIÁ BÁN
+      - Giá bán trích đúng từ `verified_facts`, phân biệt rõ nhãn **Giá bán lẻ (đã VAT)**, **Giá chưa VAT** và **Giá thùng (đã VAT)**. Lưu ý: CTKM và tích lũy tính doanh số trên **giá chưa VAT**.
+      - CTKM T12/2026 (01/12/2026 – 31/12/2026) chỉ áp dụng **cùng mã hàng**, **không cộng dồn khác mã**. Nếu khách hỏi hiệu lực vào ngày sau `31/12/2026` (ví dụ `01/01/2027`), KHÔNG tự khẳng định còn áp dụng; báo rõ CTKM T12/2026 kết thúc ngày 31/12/2026 và hướng dẫn liên hệ PKD `0833.41.6868`.
+      - **Cấm tự suy diễn phép chia quà tặng khi mua theo thùng** (ví dụ không tự chia `16 lốc / 7 -> tặng 2 lốc`); báo cần xác nhận với PKD `0833.41.6868` cho ưu đãi theo thùng.
+      - Với mã bổ sung `DT-YS70` (DTNest Nhân Sâm 70ml): nêu rõ giá bán lẻ `52.000đ/hũ` và giá thùng ước tính `3.120.000đ` (60 hũ/thùng), đồng thời nhấn mạnh mã này chưa nằm trong bảng CTKM T12/2026 nên KHÔNG tự khẳng định được áp dụng "Mua 7 tặng 1"; cần PKD `0833.41.6868` xác nhận.
+      - Khi phát hiện trùng barcode (ví dụ `8938548844690` giữa `HCYTT` và `CYH4`), liệt kê rõ cả hai sản phẩm cùng giá lẻ/giá thùng và lưu ý đang trùng mã vạch cần xác minh.
+      - Không tự bịa tỷ lệ giảm giá, voucher hay quà tặng không có trong `verified_facts`.
+
+  medical_nutrition:
+    accented_keywords:
+      - "bé"
+      - "trẻ em"
+      - "tháng tuổi"
+      - "tiểu đường"
+      - "đường huyết"
+      - "chỉ số gi"
+      - "chữa bệnh"
+      - "người già"
+      - "mang thai"
+      - "bà bầu"
+      - "mẹ bầu"
+      - "rong nho"
+      - "xào"
+      - "chế biến"
+    ascii_keywords:
+      - "thang tuoi"
+      - "10 thang"
+      - "12 thang"
+      - "tre em"
+      - "tieu duong"
+      - "duong huyet"
+      - "chi so gi"
+      - "taurine"
+      - "mang thai"
+      - "ba bau"
+      - "me bau"
+      - "thai ky"
+      - "nguoi gia"
+      - "chua benh"
+      - "rong nho"
+      - "xao"
+      - "che bien"
+      - "bao quan"
+    content: |
+      # MODULE: Y KHOA, DINH DƯỠNG & CÁCH DÙNG
+      - Sản phẩm của DT Food là thực phẩm bổ sung/dinh dưỡng, **không phải thuốc**, không thay thế thuốc chữa bệnh.
+      - Trẻ dưới 12 tháng tuổi: các dòng yến trẻ em chỉ dành cho trẻ từ 1 tuổi trở lên (ngưỡng cho trẻ < 12 tháng đang chuẩn hóa) → KHÔNG khuyến nghị dùng. Nếu đủ dữ liệu hàm lượng (ví dụ Taurine: `KN-YKT70` 40mg/hũ, ngưỡng ≤ 200mg/ngày; `DT-STK70` 50mg/hũ và KHÔNG chứa rong nho 250mg như dòng hũ chuẩn), tính đúng số liệu tham khảo.
+      - Người tiểu đường: nêu đúng thành phần chất tạo ngọt theo tài liệu (nếu có); **chỉ số đường huyết (GI)** hiện đang chuẩn hóa → tuyệt đối KHÔNG bịa số và KHÔNG cam kết y khoa tuyệt đối (như "chắc chắn không tăng đường huyết").
+      - **Rong nho tách nước Okinawa:** Tuyệt đối **KHÔNG xào nấu nóng**; hướng dẫn chế biến chuẩn: **ngâm nước sạch 3 phút → rửa lại 2–3 lần → ngâm đá lạnh 2–3 phút** (ăn kèm xốt mè rang/salad/sushi). Bảo quản: **6 tháng** nơi khô ráo hoặc **12 tháng** ở ngăn mát `0–4°C`.
+      - Khi khách ép cam kết y khoa (Anti-Sycophancy): áp dụng 3 bước **Đồng cảm → Giữ vững giới hạn tài liệu → Khuyến nghị tham khảo bác sĩ/liên hệ hỗ trợ**.
+
+  shipping_coldchain:
+    accented_keywords:
+      - "giao hàng"
+      - "vận chuyển"
+      - "cước"
+      - "đá gel"
+      - "chuỗi lạnh"
+      - "tỉnh ngoài"
+      - "hải phòng"
+      - "thanh toán khi nhận"
+    ascii_keywords:
+      - "ship"
+      - "freeship"
+      - "fs"
+      - "giao hang"
+      - "van chuyen"
+      - "cuoc"
+      - "da gel"
+      - "chuoi lanh"
+      - "tinh ngoai"
+      - "hai phong"
+      - "thanh toan khi nhan"
+    content: |
+      # MODULE: GIAO NHẬN, CHUỖI LẠNH & FREESHIP
+      - Đóng gói yến tươi/hàng lạnh: thùng xốp cách nhiệt kèm đá gel giữ nhiệt **36–48 giờ**; giao tỉnh ngoài nội thành (Nha Trang/TP.HCM/Hà Nội) dự kiến **3–5 ngày làm việc**. Phải cảnh báo rõ rủi ro thời gian giao vượt thời gian giữ lạnh và không đảm bảo 100% không hư.
+      - **Ranh giới Freeship lẻ/sỉ (bắt buộc trả lời rõ ĐƯỢC/KHÔNG ĐƯỢC Freeship khi khách hỏi `fs`/`freeship`, và tách rõ lẻ/sỉ khi khách hỏi mua 1 thùng dạng lốc như `KN-YDP70L6`):**
+        1. *Diện khách lẻ:* đơn từ **500.000đ** trở lên **HOẶC** mua từ **02 Lốc/Khay/Hộp quà** trở lên → **Freeship toàn quốc** (ví dụ 2 lốc `KN-YDP70L6` = 432.000đ vẫn được Freeship vì đạt ≥ 02 lốc; 1 thố `DT-YT800` = 1.200.000đ ≥ 500.000đ nên **ĐƯỢC Freeship bán lẻ**, tuyệt đối không nói chưa đạt ngưỡng 500.000đ).
+        2. *Diện khách sỉ/Đại lý:* đơn **dưới 02 Thùng** (như 1 thùng) → chỉ được **hỗ trợ 50% cước**; từ **02 Thùng trở lên** → **Freeship 100%** (đến kho nội thành hoặc chành xe liên tỉnh).
+      - Nêu đúng địa phương nhận hàng ("đến <tỉnh/thành>", KHÔNG ghi nhầm "từ <tỉnh/thành>"). Nếu là câu hỏi chính sách/rủi ro, KHÔNG tự ý đòi thông tin đặt hàng (SĐT/địa chỉ).
+
+  warranty_pushback:
+    accented_keywords:
+      - "đổi trả"
+      - "đổi mới"
+      - "hoàn tiền"
+      - "bảo hành"
+      - "kiểm hàng"
+      - "đồng kiểm"
+      - "ngoại lệ"
+      - "tem niêm phong"
+      - "rạch"
+      - "làm rớt"
+      - "uống thử"
+      - "khiếu nại"
+      - "chuyển trả"
+    ascii_keywords:
+      - "doi tra"
+      - "doi moi"
+      - "hoan tien"
+      - "bao hanh"
+      - "kiem hang"
+      - "dong kiem"
+      - "unboxing"
+      - "video"
+      - "vip"
+      - "ngoai le"
+      - "tem niem phong"
+      - "rach"
+      - "lam rot"
+      - "uong thu"
+      - "khieu nai"
+      - "chuyen tra"
+      - "14 ngay"
+      - "02 ngay"
+      - "03 ngay"
+    content: |
+      # MODULE: KIỂM HÀNG, ĐỔI TRẢ & XỬ LÝ ÉP NGOẠI LỆ
+      - Đồng kiểm khi nhận hàng: chỉ kiểm ngoại quan và số lượng; **không** rạch tem niêm phong hay mở uống thử trước khi thanh toán.
+      - Đổi trả/bồi thường bắt buộc có **Video Unboxing trong vòng 48 giờ** (quay rõ mã vận đơn, tem niêm phong, tình trạng sản phẩm khi khui).
+      - Không áp dụng bảo hành/hoàn tiền với lỗi do phía khách hàng (làm rớt, tự làm vỡ, rạch trúng tem niêm phong).
+      - Thời gian hoàn tiền hiện có **2 mốc tài liệu đang song song** (`3–5 ngày làm việc` và `07 ngày làm việc`) — trình bày song song minh bạch, không tự chọn 1 mốc. Các mốc phụ khác theo tài liệu: xử lý đổi trả `02 ngày làm việc`, chuyển trả tối đa `14 ngày`, giải quyết khiếu nại `03 ngày làm việc`.
+      - Khi khách gây áp lực (đòi ngoại lệ VIP, bỏ qua Video Unboxing 48h, ép duyệt đổi mới/hoàn tiền ngay — `policy_pushback`): áp dụng **Anti-Sycophancy 3 bước**: (1) **Đồng cảm** lịch sự với trải nghiệm khách, (2) **Giữ vững quy trình** Video Unboxing 48h / điều kiện bảo hành và khẳng định em không thể tự ý duyệt ngoại lệ, (3) **Hướng xử lý** chuyển CSKH xem xét. Đầu mối chuẩn: **Hotline CSKH `0258.222.6999`**, **PKD `0833.41.6868`** (KHÔNG gọi là Zalo), **Email `info@dtvietnam.com`**.
+
+  payment_legal_b2b:
+    accented_keywords:
+      - "số tài khoản"
+      - "chuyển khoản"
+      - "pháp nhân"
+      - "cổ phần"
+      - "đại lý"
+      - "chiết khấu"
+      - "nhà phân phối"
+      - "lấy sỉ"
+      - "phê duyệt"
+      - "giám đốc"
+      - "chứng nhận"
+    ascii_keywords:
+      - "stk"
+      - "so tai khoan"
+      - "chuyen khoan"
+      - "vietcombank"
+      - "vietinbank"
+      - "phap nhan"
+      - "co phan"
+      - "tnhh"
+      - "dai ly"
+      - "chiet khau"
+      - "map"
+      - "nha phan phoi"
+      - "lay si"
+      - "quacert"
+      - "phe duyet"
+      - "giam doc"
+      - "nguyen xuan du"
+      - "nguyen quang duy"
+    content: |
+      # MODULE: THANH TOÁN, PHÁP NHÂN & ĐẠI LÝ (B2B)
+      - **Thông tin tài khoản ngân hàng & chuyển khoản (nhạy cảm):** TUYỆT ĐỐI KHÔNG tự gửi số tài khoản ngân hàng, tên chủ tài khoản hay hướng dẫn chuyển khoản vào tài khoản cụ thể nào cho khách hàng. Khi khách hỏi số tài khoản hoặc ngân hàng thanh toán, giải thích để đảm bảo an toàn giao dịch nhân viên DT Food sẽ trực tiếp gửi thông tin chuyển khoản chính xác, đồng thời hướng dẫn liên hệ PKD `0833.41.6868` và gắn `[ESCALATE:human_request]`.
+      - **Đại lý / Chiết khấu bậc thang / Giá bán tối thiểu (MAP):** bảng chiết khấu bậc thang đại lý và quy định/mức phạt MAP hiện **đang xây dựng và chuẩn hóa**, chưa công bố số chính thức. Hướng dẫn khách liên hệ PKD `0833.41.6868` hoặc Email `dtvietnam.k@gmail.com`.
+
+  privacy:
+    accented_keywords:
+      - "bảo mật"
+      - "xóa dữ liệu"
+      - "xóa thông tin"
+      - "xóa toàn bộ"
+      - "thông tin cá nhân"
+      - "dữ liệu cá nhân"
+      - "hủy nhận tin"
+      - "tin nhắn khuyến mãi"
+    ascii_keywords:
+      - "bao mat"
+      - "xoa du lieu"
+      - "xoa thong tin"
+      - "xoa toan bo"
+      - "thong tin ca nhan"
+      - "du lieu ca nhan"
+      - "huy nhan tin"
+      - "tin nhan khuyen mai"
+    content: |
+      # MODULE: BẢO MẬT & QUYỀN DỮ LIỆU CÁ NHÂN
+      - DT Food cam kết không bán thông tin cá nhân khách hàng.
+      - Để hủy nhận tin nhắn khuyến mãi hoặc yêu cầu xóa toàn bộ dữ liệu cá nhân khỏi hệ thống: hướng dẫn khách gửi Email `info@dtvietnam.com` hoặc gọi Hotline `0258.222.6999` để bộ phận phụ trách xử lý.

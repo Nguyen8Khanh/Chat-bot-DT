@@ -42,6 +42,24 @@ services:
         value: "auto"
       - key: KEEPALIVE_INTERVAL_SECONDS
         value: "600"
+      - key: LITESTREAM_ENABLED
+        value: "auto"
+      - key: LITESTREAM_BUCKET
+        sync: false
+      - key: LITESTREAM_ENDPOINT
+        sync: false
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: LITESTREAM_REGION
+        value: "auto"
+      - key: LITESTREAM_PATH
+        value: "chatbot.db"
+      - key: LITESTREAM_ACCESS_KEY_ID
+        sync: false
+      - key: LITESTREAM_SECRET_ACCESS_KEY
+        sync: false
+      - key: LITESTREAM_SYNC_INTERVAL
+        value: "1s"
       - key: CORS_ORIGINS
         value: "*"
       - key: ENABLE_MESSENGER

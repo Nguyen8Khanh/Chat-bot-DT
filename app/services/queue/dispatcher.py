@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
 
 import requests
@@ -55,6 +56,25 @@ class MessengerDispatcher:
         self.settings = settings
         self.chat_service = chat_service
         self._thread_local = threading.local()
+        self._sent_mids_lock = threading.Lock()
+        self._bot_sent_mids: OrderedDict[str, None] = OrderedDict()
+
+    def record_bot_sent_mid(self, mid: str | None) -> None:
+        clean = str(mid or "").strip()
+        if not clean:
+            return
+        with self._sent_mids_lock:
+            self._bot_sent_mids[clean] = None
+            self._bot_sent_mids.move_to_end(clean)
+            while len(self._bot_sent_mids) > 500:
+                self._bot_sent_mids.popitem(last=False)
+
+    def was_sent_by_bot(self, mid: str | None) -> bool:
+        clean = str(mid or "").strip()
+        if not clean:
+            return False
+        with self._sent_mids_lock:
+            return clean in self._bot_sent_mids
 
     def _get_session(self) -> requests.Session:
         session = getattr(self._thread_local, "session", None)
@@ -90,6 +110,13 @@ class MessengerDispatcher:
                 response.status_code,
                 response.text,
             )
+            return
+        try:
+            resp_data = response.json()
+            if isinstance(resp_data, dict) and resp_data.get("message_id"):
+                self.record_bot_sent_mid(str(resp_data["message_id"]))
+        except Exception:
+            pass
 
     def send_sender_action(self, recipient_id: str, action: str) -> None:
         if self.settings.messenger_sync_drain_in_test:
@@ -172,7 +199,8 @@ class MessengerDispatcher:
                     event_id=batch_event_id,
                     event_ids=batch_event_ids or None,
                 )
-                self.send_text(sender_id, reply.answer)
+                if not reply.handoff_taken_over and reply.answer.strip():
+                    self.send_text(sender_id, reply.answer)
                 return
 
             reply = self.chat_service.chat(
@@ -183,4 +211,5 @@ class MessengerDispatcher:
                 event_id=batch_event_id,
                 event_ids=batch_event_ids or None,
             )
-            self.send_text(sender_id, reply.answer)
+            if not reply.handoff_taken_over and reply.answer.strip():
+                self.send_text(sender_id, reply.answer)

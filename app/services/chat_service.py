@@ -32,18 +32,27 @@ from app.services.consultation import (
     ProductUnderstandingService,
     ResponseDecisionEngine,
 )
+from app.prompts.loader import append_tail_constraints, compose_versioned_prompt
 from app.services.consultation.promotion_engine import (
     PromotionRule,
     extract_requested_quantity,
 )
+from app.services.consultation.response_guardrail import ResponseGuardrail
+from app.services.consultation.session_state import SessionState, SessionStateManager
+from app.services.consultation.turn_analyzer import TurnAnalysis, TurnAnalyzer
 from app.services.escalation_service import (
     DIRECT_HUMAN_HANDOFF_REPLY,
     ESCALATION_SYSTEM_INSTRUCTION,
     REASON_COMPLAINT,
     REASON_HUMAN_REQUEST,
     EscalationService,
+    detect_ambiguous_handoff_cancel,
+    detect_channel,
     detect_direct_human_request,
+    detect_handoff_cancel_request,
+    detect_handoff_keep_waiting,
     ensure_escalation_notice,
+    notify_staff_new_order_via_messenger,
     parse_escalation_marker,
 )
 from app.services.integrations.google_sheet import build_order_tool
@@ -78,6 +87,52 @@ FALLBACK_SYSTEM_PROMPT = (
     "Hãy trả lời lịch sự, chính xác dựa trên kho kiến thức của đội ngũ. "
     "Luôn dùng công cụ `search_team_knowledge` để tra cứu thông tin khi cần."
 )
+
+
+def _extract_llm_diagnostics(ai_message: Any) -> dict[str, Any]:
+    """Extract non-sensitive finish_reason & token/reasoning usage from a LangChain AIMessage."""
+    diag: dict[str, Any] = {
+        "finish_reason": None,
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "total_tokens": None,
+        "reasoning_tokens": None,
+    }
+    if ai_message is None:
+        return diag
+    resp_meta = getattr(ai_message, "response_metadata", None) or {}
+    if isinstance(resp_meta, dict):
+        fr = resp_meta.get("finish_reason")
+        if fr is not None:
+            diag["finish_reason"] = str(fr)
+        tu = resp_meta.get("token_usage") or resp_meta.get("usage") or {}
+        if isinstance(tu, dict):
+            if tu.get("prompt_tokens") is not None:
+                diag["prompt_tokens"] = int(tu["prompt_tokens"])
+            if tu.get("completion_tokens") is not None:
+                diag["completion_tokens"] = int(tu["completion_tokens"])
+            if tu.get("total_tokens") is not None:
+                diag["total_tokens"] = int(tu["total_tokens"])
+            cd = tu.get("completion_tokens_details") or {}
+            if isinstance(cd, dict) and cd.get("reasoning_tokens") is not None:
+                diag["reasoning_tokens"] = int(cd["reasoning_tokens"])
+    usage_meta = getattr(ai_message, "usage_metadata", None) or {}
+    if isinstance(usage_meta, dict):
+        if diag["prompt_tokens"] is None and usage_meta.get("input_tokens") is not None:
+            diag["prompt_tokens"] = int(usage_meta["input_tokens"])
+        if diag["completion_tokens"] is None and usage_meta.get("output_tokens") is not None:
+            diag["completion_tokens"] = int(usage_meta["output_tokens"])
+        if diag["total_tokens"] is None and usage_meta.get("total_tokens") is not None:
+            diag["total_tokens"] = int(usage_meta["total_tokens"])
+        out_details = usage_meta.get("output_token_details") or {}
+        if diag["reasoning_tokens"] is None and isinstance(out_details, dict) and out_details.get("reasoning") is not None:
+            diag["reasoning_tokens"] = int(out_details["reasoning"])
+    return diag
+
+
+def _estimate_tokens(text: str) -> int:
+    """Rough char-based token estimate when provider metadata is unavailable."""
+    return max(1, (len(text or "") + 3) // 4)
 
 
 def _extract_text(content: Any) -> str:
@@ -204,6 +259,9 @@ class ChatService:
         "cua", "sieu", "thi", "dt", "dtfood", "food", "rat", "vui", "duoc",
         "ho", "tro", "a", "nhe", "nha", "oi", "cam", "on", "shop", "helo",
         "hello", "hi", "alo", "long", "kinh",
+        "tu", "van", "san", "pham", "va", "dat", "hang", "dang", "quan", "tam",
+        "den", "nao", "gi", "can", "thong", "tin", "quy", "khach", "sang",
+        "phuc", "vu", "hay", "giup",
     }
     _IDENTITY_QUERY_MARKERS = (
         "la ai", "ban la", "em la", "ten gi", "danh tinh", "bot a",
@@ -261,6 +319,7 @@ class ChatService:
         self.context_manager = context_manager or ConversationContextManager(
             db=db, default_ttl_hours=settings.chat_history_ttl_hours
         )
+        self.session_state_manager = SessionStateManager(db=db, ttl_minutes=45.0)
         self.decision_engine = decision_engine or ResponseDecisionEngine(self.knowledge_catalog)
         self.handoff_service = handoff_service or HandoffService(db=db)
         self.escalation_service = EscalationService(db=db, settings=settings)
@@ -272,6 +331,8 @@ class ChatService:
         self._cached_model_key: tuple[Any, ...] | None = None
         self._cached_router: LLMRouter | None = None
         self._cached_router_key: tuple[Any, ...] | None = None
+        self._cached_router_llm: Any = None
+        self._cached_router_llm_key: tuple[Any, ...] | None = None
 
     def _get_lock(self, team_id: str, user_id: str, conversation_id: str) -> threading.RLock:
         key = (team_id, user_id, conversation_id)
@@ -319,6 +380,163 @@ class ChatService:
         return not self.db.has_any_messages(team_id, clean_user_id, clean_conv_id)
 
     @classmethod
+    def _is_order_draft_cancel_request(cls, question: str) -> bool:
+        """Detect explicit customer requests to cancel an in-progress OrderDraft (0-token fast-path)."""
+        ascii_low = " ".join(strip_vietnamese_accents(question or "").lower().split())
+        if not ascii_low:
+            return False
+        # Negation guard: customer asking NOT to cancel/drop their order must never delete the draft.
+        negated_cancel_phrases = (
+            "giu nguyen don",
+            "van dat don",
+            "van lay don",
+            "khong phai huy don",
+            "dung huy don",
+            "khoan huy don",
+            "khong huy don",
+            "dung bo don",
+            "don't cancel",
+            "dont cancel",
+            "do not cancel",
+            "please don't cancel",
+            "not cancel",
+        )
+        if any(p in ascii_low for p in negated_cancel_phrases) or re.search(
+            r"\b(?:dung|khong|ko|k|khoan|chua)\s+(?:co\s+)?(?:huy|bo)\s+(?:don|hang)\b",
+            ascii_low,
+        ):
+            return False
+        cancel_markers = (
+            "huy don",
+            "dung len don",
+            "khong len don",
+            "khong dat nua",
+            "thoi khong dat",
+            "thoi khong mua",
+            "khong mua nua",
+            "bo don",
+            "huy bo don",
+            "chua can gap",
+            "cancel order",
+            "cancel my order",
+            "cancel this order",
+            "dont want to order",
+            "don't want to order",
+        )
+        return any(m in ascii_low for m in cancel_markers)
+
+    @classmethod
+    def _detect_multi_address_order_mode(cls, question: str) -> str:
+        """Detect multi-address order requests: returns 'none', 'sequential', or 'handoff'."""
+        ascii_low = " ".join(strip_vietnamese_accents(question or "").lower().split())
+        if not ascii_low:
+            return "none"
+
+        phones = [
+            p
+            for p in re.findall(r"(?<!\d)0[35789]\d{8}(?!\d)", ascii_low)
+            if p not in {"0833416868", "0833831183"}
+        ]
+        unique_phones = list(dict.fromkeys(phones))
+        delivery_clauses = re.findall(r"\b(?:giao|ship|gui)\s+(?:ve|den|toi|cho)\b", ascii_low)
+
+        explicit_multi_addr = (
+            any(
+                k in ascii_low
+                for k in (
+                    "nhieu dia chi",
+                    "cac dia chi",
+                    "nhieu noi nhan",
+                    "nhieu nguoi nhan",
+                    "nhieu diem giao",
+                    "dia chi khac nhau",
+                    "giao rieng",
+                    "them 1 dia chi",
+                    "them mot dia chi",
+                    "them dia chi",
+                    "dia chi nua",
+                    "dia chi thu 2",
+                    "noi nhan thu 2",
+                    "giao them 1 dia chi",
+                    "giao them 1 noi",
+                    "gui them 1 dia chi",
+                    "them 1 dc",
+                    "them dc",
+                    "1 dc nua",
+                    "dc thu 2",
+                    "another address",
+                    "second address",
+                    "2 addresses",
+                    "multiple addresses",
+                )
+            )
+            or bool(re.search(r"\b[2-9]\d*\s*(?:dia chi|noi nhan|nguoi nhan|diem giao)\b", ascii_low))
+            or bool(re.search(r"\b(?:don|dia chi|noi)\s*1\b.*\b(?:don|dia chi|noi)\s*2\b", ascii_low))
+            or bool(re.search(r"\b(?:1|mot)\s+don\b.*\b(?:1|mot)\s+don\b", ascii_low))
+            or bool(re.search(r"\btach\s+(?:thanh\s+)?[2-9]\s*don\b", ascii_low))
+            or (
+                "nhieu don" in ascii_low
+                and any(k in ascii_low for k in ("dia chi", "giao", "dat", "chot", "bieu", "tang"))
+            )
+        )
+
+        has_multi_signal = explicit_multi_addr or len(unique_phones) >= 2 or len(delivery_clauses) >= 2
+        if not has_multi_signal:
+            return "none"
+
+        # Exclude undecided single-address choice questions ("giao về nhà hay giao về công ty?")
+        if (
+            len(unique_phones) < 2
+            and not explicit_multi_addr
+            and re.search(r"\b(?:hay|hoac)\b", ascii_low)
+            and not any(k in ascii_low for k in ("ca hai", "ca 2", "2 noi", "2 don", "tach"))
+        ):
+            return "none"
+
+        # Exclude shipping coverage questions ("có ship về Hà Nội với ship về Đà Nẵng không?")
+        if (
+            len(unique_phones) < 2
+            and not explicit_multi_addr
+            and re.search(r"\bco\s+(?:ship|giao|gui)\b", ascii_low)
+            and re.search(r"\b(?:khong|ko|k)\b", ascii_low)
+            and not any(k in ascii_low for k in ("dat", "chot", "len don", "giao giup", "gui giup", "lay"))
+        ):
+            return "none"
+
+        # Exclude pure policy/shipping-time questions (no order verb, no explicit multi-address, < 2 phones)
+        if (
+            len(unique_phones) < 2
+            and not explicit_multi_addr
+            and any(
+                k in ascii_low
+                for k in ("bao nhieu ngay", "mat may ngay", "phi ship bao nhieu", "co giao toan quoc", "co freeship")
+            )
+            and not any(k in ascii_low for k in ("dat", "chot", "len don", "giao giup", "gui giup"))
+        ):
+            return "none"
+
+        gift_list_markers = (
+            "danh sach",
+            "file excel",
+            "qua bieu",
+            "qua tet",
+            "bieu tang",
+            "tang doi tac",
+            "tang khach",
+            "tang nhan vien",
+            "so luong lon",
+        )
+        if (
+            any(k in ascii_low for k in gift_list_markers)
+            or len(unique_phones) >= 3
+            or len(delivery_clauses) >= 3
+            or bool(re.search(r"\b(?:[3-9]|\d{2,})\s*(?:dia chi|noi nhan|nguoi nhan|diem giao|don)\b", ascii_low))
+        ):
+            return "handoff"
+
+        return "sequential"
+
+    @classmethod
     def is_pure_greeting(cls, question: str) -> bool:
         """Return True when the message is purely a greeting without a product query."""
         return cls._classify_small_talk(question.strip()) == "greeting"
@@ -347,6 +565,13 @@ class ChatService:
             error_type: str | None = None,
             cache_hit: str = "none",
             order_status: str | None = None,
+            calls_per_turn: int = 1,
+            prompt_tokens: int | None = None,
+            completion_tokens: int | None = None,
+            total_tokens: int | None = None,
+            system_prompt_tokens: int | None = None,
+            reasoning_tokens: int | None = None,
+            finish_reason: str | None = None,
         ) -> None:
             nonlocal metric_recorded
             if metric_recorded or self.metrics_service is None:
@@ -362,8 +587,15 @@ class ChatService:
                     latency_ms=(time.perf_counter() - turn_start) * 1000.0,
                     fallback_used=fallback_used,
                     error_type=error_type,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=total_tokens,
                     cache_hit=cache_hit,
                     order_status=order_status,
+                    calls_per_turn=calls_per_turn,
+                    system_prompt_tokens=system_prompt_tokens,
+                    reasoning_tokens=reasoning_tokens,
+                    finish_reason=finish_reason,
                 )
             except Exception:
                 pass
@@ -453,6 +685,32 @@ class ChatService:
         prompts = self.knowledge_service.get_active_prompts(team_id)
         joined = "\n\n".join(p.strip() for p in prompts if p and p.strip())
         return joined if joined else FALLBACK_SYSTEM_PROMPT
+
+    def _get_router_llm_factory(self) -> Any:
+        api_key = self.settings.groq_api_key.strip() or self.settings.llm_api_key.strip()
+        if not api_key or self.settings.llm_provider.strip().lower() != "groq":
+            return None
+        router_model = (self.settings.llm_router_model or "openai/gpt-oss-20b").strip()
+        timeout_s = float(self.settings.llm_router_timeout_seconds or 4.5)
+        router_max_tokens = int(getattr(self.settings, "llm_router_max_tokens", 550) or 550)
+        key = (router_model, timeout_s, router_max_tokens)
+
+        def _factory() -> Any:
+            with self._model_lock:
+                if self._cached_router_llm is not None and self._cached_router_llm_key == key:
+                    return self._cached_router_llm
+                prov = GroqLLMProvider(
+                    api_key=api_key,
+                    model=router_model,
+                    temperature=0.0,
+                    max_tokens=router_max_tokens,
+                    timeout_seconds=timeout_s,
+                )
+                self._cached_router_llm = prov.build_chat_model()
+                self._cached_router_llm_key = key
+                return self._cached_router_llm
+
+        return _factory
 
     def _get_router(self, primary_model: Any) -> LLMRouter:
         if self._injected_router is not None:
@@ -588,18 +846,21 @@ class ChatService:
     ) -> bool:
         """Detect whether the turn involves ordering, phone/address validation, or checkout."""
         ascii_lower = strip_vietnamese_accents(clean_question).lower()
-        order_markers = (
-            "dat hang", "dat don", "mua ", "ban ", "chot don", "giao hang", "dia chi",
-            "so dien thoai", "sdt", "thanh toan", "cod", "chuyen khoan", "tien mat",
-            "phuong ", "xa ", "quan ", "huyen ", "tinh ", "thanh pho",
-            "duong ", "thon ", "xom ", "ap ", "so nha",
+
+        # 1. Hard checkout/contact/slot signals always stay on the tool-calling order path.
+        hard_order_markers = (
+            "chot don", "len don", "xac nhan dat", "dat don", "lay giup",
+            "them cho toi", "them cho em", "them cho anh", "them cho chi",
+            "ten toi la", "ten em la", "ten anh la", "ten chi la",
         )
-        if any(m in ascii_lower for m in order_markers):
+        if any(m in ascii_lower for m in hard_order_markers):
             return True
         if re.search(r"\b(?:0\d{8,10}|(?:dt|ql|tl)\s*\d+)\b", ascii_lower):
             return True
         if validate_address(clean_question).is_valid:
             return True
+
+        # 2. If recent AI turn is already in checkout/slot-filling flow, keep tool-calling active.
         for msg in history_messages[-4:]:
             if isinstance(msg, AIMessage):
                 txt = _extract_text(msg.content)
@@ -619,6 +880,42 @@ class ChatService:
                     )
                 ):
                     return True
+
+        # 3. Conditional/policy/info questions mentioning "mua"/"đặt"/"chuyển khoản"
+        # must NOT trigger the multi-step tool-calling order loop.
+        policy_or_info_markers = (
+            "co duoc", "co bi", "co dam bao", "co mat phi", "freeship",
+            "tinh ship", "phi ship", "chinh sach", "doi tra", "kiem hang",
+            "khuyen mai", "uu dai", "bao nhieu", "the nao", "tai sao",
+            "stk", "so tai khoan", "chuoi lanh", "da gel", "dai ly",
+            "chiet khau", "bao mat", "xoa thong tin", "xoa du lieu",
+            "ten phap nhan", "phap nhan",
+            "tieu duong", "duong huyet", "chi so gi", "taurine", "chua benh",
+        )
+        has_explicit_slot = bool(
+            re.search(r"\b(?:sdt|so dien thoai|dia chi|so nha|thon|xom|ap)\b", ascii_lower)
+        )
+        if not has_explicit_slot and (
+            any(m in ascii_lower for m in policy_or_info_markers)
+            or "?" in clean_question
+        ):
+            return False
+
+        # 4. Remaining direct order/shipping/payment turns.
+        order_markers = (
+            "dat hang", "mua ", "ban ", "giao hang", "dia chi",
+            "so dien thoai", "sdt", "thanh toan", "cod", "chuyen khoan", "tien mat",
+            "phuong ", "xa ", "quan ", "huyen ", "tinh ", "thanh pho",
+            "thon ", "xom ", "ap ", "so nha",
+            "toi muon mua", "minh muon mua", "minh dat",
+        )
+        if any(m in ascii_lower for m in order_markers):
+            return True
+        if re.search(
+            r"\b(?:cho\s+(?:toi|em|anh|chi|minh)|(?:toi|minh|em|anh|chi)\s+(?:lay|dat))\s+\d+\b",
+            ascii_lower,
+        ):
+            return True
         return False
 
     @classmethod
@@ -860,35 +1157,75 @@ class ChatService:
             patch["payment_method"] = "COD"
 
         # 4. Extract customer name and optional pre-phone address when paired with phone/sdt
+        _bad_name_labels = {
+            "so dien thoai", "dien thoai", "sdt", "dt", "so", "sđt", "lien he",
+            "goi", "dia chi", "dia chi giao hang", "nguoi nhan", "ho ten", "ten",
+            "toi", "em", "anh", "chi", "minh", "gui", "ship", "giao", "cho",
+        }
         pre_phone_addr: str | None = None
         pre_phone_addr_res: Any = None
         if phone_m:
-            lead = re.split(r"\b(?:sdt|sđt|dt)\b", clean_question[: phone_m.start()], flags=re.IGNORECASE)[0]
-            lead_clean = re.sub(r"^(?:anh|chị|em|tên|mình|tôi)\s+", "", lead.strip(" ,:-"), flags=re.IGNORECASE).strip()
-            split_name, split_addr, split_addr_res = self._split_leading_name_and_address(
-                lead_clean,
-                need_name=True,
+            lead = re.split(
+                r"\b(?:so\s+dien\s+thoai|số\s+điện\s+thoại|dien\s+thoai|điện\s+thoại|sdt|sđt|dt)\b",
+                clean_question[: phone_m.start()],
+                flags=re.IGNORECASE,
+            )[0]
+            lead_clean = re.sub(
+                r"^(?:họ\s+và\s+tên|họ\s+tên|tên\s+(?:tôi|em|anh|chị|mình)\s+là|tên\s+là|người\s+nhận(?:\s+là)?|anh|chị|em|tên|mình|tôi)\s*[:,-]?\s*",
+                "",
+                lead.strip(" ,:-."),
+                flags=re.IGNORECASE,
+            ).strip(" ,:-.")
+            lead_ascii = strip_vietnamese_accents(lead_clean).lower().strip()
+            if lead_clean and lead_ascii not in _bad_name_labels:
+                split_name, split_addr, split_addr_res = self._split_leading_name_and_address(
+                    lead_clean,
+                    need_name=True,
+                )
+                if split_addr_res is not None and split_addr_res.is_valid:
+                    if split_name and strip_vietnamese_accents(split_name).lower().strip() not in _bad_name_labels:
+                        patch["customer_name"] = split_name
+                    pre_phone_addr = split_addr
+                    pre_phone_addr_res = split_addr_res
+                elif 2 <= len(lead_clean) <= 50 and not re.search(r"\d", lead_clean):
+                    patch["customer_name"] = lead_clean
+        else:
+            name_m = re.match(
+                r"^(?:họ\s+và\s+tên|họ\s+tên|tên\s+(?:tôi|em|anh|chị|mình)\s+là|tên\s+là|người\s+nhận(?:\s+là)?)\s*[:,-]?\s*(.+)$",
+                clean_question.strip(),
+                flags=re.IGNORECASE,
             )
-            if split_addr_res is not None and split_addr_res.is_valid:
-                if split_name:
-                    patch["customer_name"] = split_name
-                pre_phone_addr = split_addr
-                pre_phone_addr_res = split_addr_res
-            elif 2 <= len(lead_clean) <= 50 and not re.search(r"\d", lead_clean):
-                patch["customer_name"] = lead_clean
+            if name_m:
+                cand_name = name_m.group(1).strip(" ,:-.")
+                cand_name_ascii = strip_vietnamese_accents(cand_name).lower().strip()
+                if (
+                    2 <= len(cand_name) <= 50
+                    and not re.search(r"\d", cand_name)
+                    and cand_name_ascii not in _bad_name_labels
+                ):
+                    patch["customer_name"] = cand_name
 
         # 5. Extract road hint / address and validate deterministically
         existing_addr = str(prev_payload.get("address", "") or "").strip()
         existing_comp = dict(prev_payload.get("address_components") or {})
+        addr_label_re = re.compile(
+            r"^(?:địa\s+chỉ\s+giao\s+hàng(?:\s+là)?|dia\s+chi\s+giao\s+hang(?:\s+la)?|"
+            r"địa\s+chỉ\s+nhận\s+hàng(?:\s+là)?|dia\s+chi\s+nhan\s+hang(?:\s+la)?|"
+            r"địa\s+chỉ(?:\s+là)?|dia\s+chi(?:\s+la)?|"
+            r"giao\s+(?:về|đến|tới|tại|hàng\s+tại|hàng\s+ở|hàng\s+về)|"
+            r"nhận\s+(?:ở|tại))\s*[:,-]?\s*",
+            flags=re.IGNORECASE,
+        )
 
         if phone_m:
-            tail = clean_question[phone_m.end() :].strip(" ,:-")
+            tail = clean_question[phone_m.end() :].strip(" ,:-.")
             tail = re.sub(
                 r"\b(?:chuyen\s*khoan|chuyển\s*khoản|tien\s*mat|tiền\s*mặt|cod)\b.*$",
                 "",
                 tail,
                 flags=re.IGNORECASE,
-            ).strip(" ,:-")
+            ).strip(" ,:-.")
+            tail = addr_label_re.sub("", tail).strip(" ,:-.")
             if tail:
                 addr_res = validate_address(tail)
                 if addr_res.is_valid:
@@ -901,13 +1238,14 @@ class ChatService:
                 elif addr_res.error:
                     validation_notes.append(f"ĐỊA CHỈ CẦN BỔ SUNG: {addr_res.error}")
             elif pre_phone_addr and pre_phone_addr_res is not None and pre_phone_addr_res.is_valid:
-                patch["address"] = pre_phone_addr
+                clean_pre_addr = addr_label_re.sub("", pre_phone_addr).strip(" ,:-.")
+                patch["address"] = clean_pre_addr
                 merged_c = OrderDraftService.merge_address_components(
                     existing_comp, pre_phone_addr_res.address_components
                 )
                 patch["address_components"] = merged_c
                 validation_notes.append(
-                    f"ĐỊA CHỈ HỢP LỆ (KHÔNG HỎI LẠI SỐ NHÀ/QUẬN): {pre_phone_addr}"
+                    f"ĐỊA CHỈ HỢP LỆ (KHÔNG HỎI LẠI SỐ NHÀ/QUẬN): {clean_pre_addr}"
                 )
         elif has_order_intent or active_draft is not None:
             # Handle bare rural addresses (no Thôn/Xã/commas), leading name + address, or road hints
@@ -920,7 +1258,8 @@ class ChatService:
                 "",
                 clean_question,
                 flags=re.IGNORECASE,
-            ).strip(" ,:-")
+            ).strip(" ,:-.")
+            cand_no_pay = addr_label_re.sub("", cand_no_pay).strip(" ,:-.")
             extracted_name, extracted_addr, extracted_addr_res = self._split_leading_name_and_address(
                 cand_no_pay,
                 need_name=not bool(prev_payload.get("customer_name")),
@@ -1006,25 +1345,27 @@ class ChatService:
         greeting_already_sent: bool,
         clean_question: str,
         history_messages: list[HumanMessage | AIMessage],
+        intents: list[str] | tuple[str, ...] = (),
+        interaction_mode: str = "inquiry",
+        session_state: SessionState | None = None,
     ) -> str:
-        """Compose system prompt preserving business rules while adding only relevant turn modules."""
-        base_prompt = self._build_system_prompt(team_id)
-        modules: list[str] = [base_prompt, ESCALATION_SYSTEM_INSTRUCTION]
+        """Compose version-controlled modular system prompt for default team (with DB fallback for custom teams)."""
+        extra_modules: list[str] = [ESCALATION_SYSTEM_INSTRUCTION]
 
         if is_brand_new and not greeting_already_sent:
-            modules.append(
+            extra_modules.append(
                 "# TRẠNG THÁI LƯỢT HỘI THOẠI HIỆN TẠI\n"
                 "- Đây là câu trả lời ĐẦU TIÊN của bạn trong cuộc trò chuyện này. "
                 "Hãy tự giới thiệu ngắn gọn mình là trợ lý AI của Siêu Thị DT trước khi trả lời khách hàng."
             )
         elif greeting_already_sent:
-            modules.append(
+            extra_modules.append(
                 "# ĐÃ GỬI LỜI CHÀO ĐẦU TIÊN\n"
                 "Hệ thống vừa gửi lời chào và giới thiệu danh tính tới khách hàng ở tin nhắn ngay trước đó. "
                 "Hãy đi thẳng vào trả lời nội dung tin nhắn của khách, không lặp lại lời chào hay tự giới thiệu lại."
             )
         elif not is_brand_new and not self._is_identity_question(clean_question):
-            modules.append(
+            extra_modules.append(
                 "# QUY TẮC TIẾP NỐI HỘI THOẠI\n"
                 "Đã chào và giới thiệu danh tính với khách ở lượt trước. "
                 "TUYỆT ĐỐI KHÔNG lặp lại câu chào (\"Dạ em chào anh/chị...\") hay tự giới thiệu danh tính "
@@ -1033,12 +1374,40 @@ class ChatService:
             )
 
         if self._has_order_or_validation_intent(clean_question, history_messages):
-            modules.append(
+            extra_modules.append(
                 "# NGỮ CẢNH ĐƠN HÀNG ĐANG HOẠT ĐỘNG\n"
                 "Ưu tiên kiểm tra đủ 6 thông tin đơn hàng và xác thực SĐT/địa chỉ qua `validate_order_info` trước khi tóm tắt."
             )
 
-        return "\n\n".join(modules)
+        if session_state is not None:
+            extra_modules.append(session_state.format_prompt_block())
+
+        if team_id == self.settings.default_team_id:
+            # Keep version-controlled app/prompts/ as primary prompt while honoring
+            # explicit custom prompt overrides updated via /v1/knowledge API.
+            try:
+                db_prompts = self.knowledge_service.get_active_prompts(team_id)
+                for dp in db_prompts:
+                    dp_s = (dp or "").strip()
+                    if (
+                        dp_s
+                        and "QUY TẮC AN TOÀN" not in dp_s
+                        and "ĐỐI CHIẾU NGUỒN" not in dp_s
+                        and len(dp_s) <= 2500
+                    ):
+                        extra_modules.insert(0, dp_s)
+            except Exception:
+                pass
+            prompt_text, _ = compose_versioned_prompt(
+                intents=intents,
+                query=clean_question,
+                interaction_mode=interaction_mode,
+                extra_sections=extra_modules,
+            )
+            return prompt_text
+
+        base_prompt = self._build_system_prompt(team_id)
+        return "\n\n".join([base_prompt, *extra_modules])
 
     def _build_transactional_order_tool(
         self,
@@ -1098,6 +1467,21 @@ class ChatService:
                 return f"LỖI: {res.error}"
 
             committed_flag[0] = True
+            if not res.duplicate:
+                notify_staff_new_order_via_messenger(
+                    settings,
+                    order_id=str(res.order_id or ""),
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    channel=detect_channel(conversation_id),
+                    customer_name=customer_name,
+                    phone_number=res.normalized_phone or phone_number,
+                    address=address,
+                    product_name=product_name,
+                    quantity=quantity,
+                    total_amount=total_amount,
+                    payment_method=payment_method or "Chưa xác định",
+                )
             if (
                 settings.app_env.strip().lower() == "test"
                 and settings.order_sync_dispatch_in_test
@@ -1105,7 +1489,7 @@ class ChatService:
             ):
                 outbox_worker.process_once(limit=5)
 
-            return f"THÀNH CÔNG: Đã xác nhận ghi nhận đơn hàng {res.order_id} vào hệ thống nội bộ (đang chờ đồng bộ Google Sheets)."
+            return f"THÀNH CÔNG: Đã ghi nhận đơn hàng {res.order_id} ở trạng thái chờ nhân viên duyệt và đã gửi thông báo cho nhân viên xác nhận."
 
         desc = (
             legacy_tool.description
@@ -1293,17 +1677,19 @@ class ChatService:
             return None
         ascii_lower = strip_vietnamese_accents(clean_question).lower()
         tokens = re.findall(r"[^\W_]+", ascii_lower, flags=re.UNICODE)
-        if not tokens or len(tokens) > 8:
+        if not tokens:
             return None
-        if not all(tok in cls._SMALL_TALK_ALLOWED_TOKENS for tok in tokens):
+        if len(tokens) <= 8 and all(tok in cls._SMALL_TALK_ALLOWED_TOKENS for tok in tokens):
+            if any(tok in cls._GREETING_CORE_TOKENS for tok in tokens):
+                return "greeting"
+            if any(tok in cls._THANKS_FAREWELL_CORE_TOKENS for tok in tokens):
+                return "thanks_farewell"
+            if "oi" in tokens and len(tokens) <= 5:
+                return "greeting"
+        # Safe natural/playful greeting & closing check (strictly domain-clean, non-identity)
+        if cls._is_identity_question(clean_question):
             return None
-        if any(tok in cls._GREETING_CORE_TOKENS for tok in tokens):
-            return "greeting"
-        if any(tok in cls._THANKS_FAREWELL_CORE_TOKENS for tok in tokens):
-            return "thanks_farewell"
-        if "oi" in tokens and len(tokens) <= 5:
-            return "greeting"
-        return None
+        return ResponseDecisionEngine.classify_natural_small_talk(clean_question)
 
     @staticmethod
     def _is_phone_only_message(clean_question: str) -> bool:
@@ -1316,12 +1702,46 @@ class ChatService:
         ascii_lower = strip_vietnamese_accents(question).lower()
         return any(marker in ascii_lower for marker in cls._IDENTITY_QUERY_MARKERS)
 
+    @staticmethod
+    def _is_truncated_reply(answer: str, finish_reason: str | None = None) -> bool:
+        """Detect replies cut off mid-sentence or mid-token (e.g. reasoning_tokens exhausting max_tokens)."""
+        if (finish_reason or "").strip().lower() == "length":
+            return True
+        txt = (answer or "").strip()
+        if not txt:
+            return False
+        # Unclosed bold markdown marker
+        if txt.count("**") % 2 == 1:
+            return True
+        # Valid sentence endings for Vietnamese answers
+        endings = (".", "!", "?", "”", "\"", ")", "]", "ạ", "nhé", "nha", "đ", "đồng", "h", "%", "…")
+        if txt.endswith(endings):
+            return False
+        # Suspicious trailing incomplete ASCII word fragment (e.g. "0,6 g is") or dangling connector
+        raw_last_tok = txt.split()[-1].strip(",;:-–—") if txt.split() else ""
+        if raw_last_tok.isupper():
+            return False
+        last_tok = raw_last_tok.lower()
+        if last_tok in {"is", "va", "và", "cua", "của", "cho", "tai", "tại", "khi", "nhu", "như", "la", "là", "tu", "từ", "den", "đến", "gom", "gồm", "co", "có"}:
+            return True
+        if re.search(r"\b\d+[.,]?\d*\s*(?:g|ml|mg)\s+[a-z]{1,3}$", txt.lower()):
+            return True
+        if len(txt) < 120 and txt[-1].isalnum() and not txt.endswith(("ạ", "nhé", "nha", "đ")):
+            # Only flag a standalone 1–2 lowercase ASCII fragment (avoid matching identifiers/uppercase tags)
+            if re.fullmatch(r"[a-z]{1,2}", last_tok) and last_tok not in {"a", "e", "em", "ai", "ok", "di", "ra", "an"}:
+                return True
+        return False
+
     @classmethod
     def _is_pure_greeting_or_intro_block(cls, text: str) -> bool:
         """Return True when text contains only greeting/self-introduction phrases."""
         ascii_lower = strip_vietnamese_accents(text).lower()
+        if any(ch.isdigit() for ch in ascii_lower):
+            return False
         tokens = re.findall(r"[^\W_]+", ascii_lower, flags=re.UNICODE)
-        return bool(tokens) and all(tok in cls._GREETING_INTRO_ONLY_TOKENS for tok in tokens)
+        if not tokens or len(tokens) > 45:
+            return False
+        return all(tok in cls._GREETING_INTRO_ONLY_TOKENS for tok in tokens)
 
     @classmethod
     def _strip_redundant_greeting_prefix(cls, text: str) -> str:
@@ -1334,9 +1754,17 @@ class ChatService:
     @classmethod
     def _is_order_confirmation_message(cls, clean_question: str) -> bool:
         """Return True when the customer message is a short order confirmation."""
+        if not clean_question or "?" in clean_question:
+            return False
         ascii_lower = strip_vietnamese_accents(clean_question).lower()
         tokens = re.findall(r"[^\W_]+", ascii_lower, flags=re.UNICODE)
         if not tokens or len(tokens) > 5:
+            return False
+        hesitation_or_question_tokens = {
+            "chua", "khong", "ko", "khoan", "nhung", "gi", "sao",
+            "bao", "nhieu", "freeship", "ship", "huy", "gia", "may",
+        }
+        if any(t in hesitation_or_question_tokens for t in tokens):
             return False
         normalized = " ".join(tokens)
         if normalized in cls._ORDER_CONFIRM_PHRASES:
@@ -1390,8 +1818,31 @@ class ChatService:
             return clean_question
 
         lower_q = clean_question.lower()
+        ascii_q = strip_vietnamese_accents(lower_q)
+        explicit_ref_markers = (
+            "loại đó", "loại này", "sản phẩm này", "sản phẩm đó",
+            "hũ đó", "hộp đó", "cái đó", "cái này", "nó",
+        )
+        has_explicit_ref = any(
+            re.search(rf"(?<!\w){re.escape(m)}(?!\w)", lower_q)
+            for m in explicit_ref_markers
+        )
+        has_self_contained_product = bool(
+            re.search(
+                r"\b(?:kn-[a-z0-9]+|dt-[a-z0-9]+|tm4v|hcytt|cyh4|cyh2|cyrn|cynv|"
+                r"rong nho|thach|che yen|hop qua|qua tet|sua yen|yen tuoi|yen tho|"
+                r"dtnest|khanest|okinawa|baby joy)\b",
+                ascii_q,
+            )
+        )
+        if has_self_contained_product and not has_explicit_ref:
+            return clean_question
+
         tokens = re.findall(r"[^\W_]+", lower_q, flags=re.UNICODE)
-        has_marker = any(marker in lower_q for marker in cls._FOLLOWUP_MARKERS)
+        has_marker = any(
+            re.search(rf"(?<!\w){re.escape(marker)}(?!\w)", lower_q)
+            for marker in cls._FOLLOWUP_MARKERS
+        )
         is_elliptical_question = len(tokens) <= 4 and (
             "?" in clean_question
             or any(tok in cls._ELLIPTICAL_INTERROGATIVES for tok in tokens)
@@ -1497,6 +1948,7 @@ class ChatService:
         max_chars: int | None = None,
         max_tokens_override: int | None = None,
         prompt_already_grounded: bool = False,
+        diagnostics_out: dict[str, Any] | None = None,
     ) -> str:
         """Search team knowledge directly, inject context into prompt, and invoke model once."""
         resolved_k = top_k if top_k is not None else self.settings.rag_top_k
@@ -1526,8 +1978,16 @@ class ChatService:
 
         invokable = model
         if max_tokens_override is not None and hasattr(model, "bind"):
+            model_name_hint = str(
+                getattr(model, "model_name", "") or getattr(model, "model", "")
+            ).lower()
+            effective_override = (
+                max(int(max_tokens_override), 1400)
+                if "gpt-oss" in model_name_hint
+                else int(max_tokens_override)
+            )
             try:
-                invokable = model.bind(max_tokens=max_tokens_override)
+                invokable = model.bind(max_tokens=effective_override)
             except Exception:
                 invokable = model
 
@@ -1538,8 +1998,22 @@ class ChatService:
                 HumanMessage(content=clean_question),
             ]
         )
+        diag = _extract_llm_diagnostics(ai_message)
+        if diagnostics_out is not None:
+            diagnostics_out.clear()
+            diagnostics_out.update(diag)
+            diagnostics_out["system_prompt_tokens"] = _estimate_tokens(direct_prompt)
         raw_content = getattr(ai_message, "content", ai_message)
-        return _extract_text(raw_content)
+        text = _extract_text(raw_content)
+        if not text:
+            logger.warning(
+                "LLM returned empty content in direct RAG: team=%s finish_reason=%s reasoning_tokens=%s completion_tokens=%s",
+                team_id,
+                diag.get("finish_reason"),
+                diag.get("reasoning_tokens"),
+                diag.get("completion_tokens"),
+            )
+        return text
 
     def _build_consultation_context_block(
         self,
@@ -1622,6 +2096,13 @@ class ChatService:
             error_type: str | None = None,
             cache_hit: str = "none",
             order_status: str | None = None,
+            calls_per_turn: int = 1,
+            prompt_tokens: int | None = None,
+            completion_tokens: int | None = None,
+            total_tokens: int | None = None,
+            system_prompt_tokens: int | None = None,
+            reasoning_tokens: int | None = None,
+            finish_reason: str | None = None,
         ) -> None:
             nonlocal metric_recorded
             if metric_recorded or self.metrics_service is None:
@@ -1637,14 +2118,71 @@ class ChatService:
                     latency_ms=(time.perf_counter() - turn_start) * 1000.0,
                     fallback_used=fallback_used,
                     error_type=error_type,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=total_tokens,
                     cache_hit=cache_hit,
                     order_status=order_status,
+                    calls_per_turn=calls_per_turn,
+                    system_prompt_tokens=system_prompt_tokens,
+                    reasoning_tokens=reasoning_tokens,
+                    finish_reason=finish_reason,
                 )
             except Exception:
                 pass
 
         lock = self._get_lock(team_id, clean_user_id, clean_conv_id)
         with lock:
+            active_ho: dict[str, Any] | None = None
+            try:
+                active_ho = self.handoff_service.get_active_handoff(
+                    team_id,
+                    clean_user_id,
+                    clean_conv_id,
+                )
+            except Exception:
+                logger.debug("Could not inspect active handoff state", exc_info=True)
+
+            if active_ho is not None and active_ho.get("status") == "accepted":
+                saved_user = self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="user",
+                    content=clean_question,
+                )
+                try:
+                    with self.db._lock:
+                        conn = self.db._connect()
+                        try:
+                            HandoffService._insert_event(
+                                conn,
+                                team_id=team_id,
+                                handoff_id=str(active_ho["id"]),
+                                event_type="customer_message_while_accepted",
+                                actor_role="user",
+                                actor_id=clean_user_id,
+                                detail=clean_question[:200],
+                            )
+                            conn.commit()
+                        finally:
+                            self.db._close_conn(conn)
+                except Exception:
+                    logger.debug("Could not record handoff customer message event", exc_info=True)
+                _record_metric(provider="none", model_name="handoff_paused")
+                return ChatResponse(
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    team_id=team_id,
+                    answer="",
+                    sources=[],
+                    escalated=True,
+                    handoff_id=str(active_ho["id"]),
+                    handoff_status="accepted",
+                    handoff_taken_over=True,
+                    created_at=saved_user["created_at"],
+                )
+
             is_brand_new = not self.db.has_any_messages(
                 team_id,
                 clean_user_id,
@@ -1689,10 +2227,66 @@ class ChatService:
                 max_age_hours=self.settings.chat_history_ttl_hours,
             )
 
+            if active_ho is not None and active_ho.get("status") == "pending_agent":
+                pending_ho_id = str(active_ho["id"])
+                pending_reply: str | None = None
+                pending_status_out: str = "pending_agent"
+                if detect_handoff_cancel_request(clean_question):
+                    self.handoff_service.close_handoff(
+                        team_id,
+                        pending_ho_id,
+                        closed_by=clean_user_id,
+                        reason="Khách hủy yêu cầu chờ nhân viên",
+                        actor_role="user",
+                    )
+                    pending_status_out = "closed"
+                    pending_reply = (
+                        "Dạ em đã hủy yêu cầu chờ nhân viên hỗ trợ theo ý anh/chị rồi ạ. "
+                        "Các thông tin đơn nháp (nếu có) vẫn được giữ nguyên. Anh/chị cần em tư vấn gì tiếp theo ạ?"
+                    )
+                elif detect_handoff_keep_waiting(clean_question):
+                    pending_reply = (
+                        "Dạ em vẫn giữ nguyên yêu cầu chờ nhân viên hỗ trợ cho anh/chị ạ. "
+                        "Hiện chưa có nhân viên tiếp nhận, trong lúc chờ em vẫn có thể tư vấn sản phẩm, giá và chính sách giúp anh/chị nhé."
+                    )
+                elif detect_ambiguous_handoff_cancel(clean_question):
+                    pending_reply = (
+                        "Dạ anh/chị cho em xác nhận lại: anh/chị muốn hủy yêu cầu chờ nhân viên hỗ trợ "
+                        "hay muốn hủy đơn hàng nháp ạ?"
+                    )
+                if pending_reply is not None:
+                    self.db.append_message(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        role="user",
+                        content=clean_question,
+                    )
+                    saved_pending = self.db.append_message(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        role="assistant",
+                        content=pending_reply,
+                    )
+                    _record_metric(provider="none", model_name="handoff_pending_control")
+                    return ChatResponse(
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        team_id=team_id,
+                        answer=pending_reply,
+                        sources=[],
+                        escalated=(pending_status_out == "pending_agent"),
+                        handoff_id=pending_ho_id,
+                        handoff_status=pending_status_out,
+                        created_at=saved_pending["created_at"],
+                    )
+
             if detect_direct_human_request(clean_question):
                 escalation_reason = REASON_HUMAN_REQUEST
                 ho_error: str | None = None
                 handoff_id: str | None = None
+                ho_is_dup = False
                 answer = DIRECT_HUMAN_HANDOFF_REPLY
                 try:
                     ho = self.handoff_service.create_handoff(
@@ -1706,9 +2300,30 @@ class ChatService:
                         open_questions=[],
                         idempotency_key=event_id,
                         event_ids=event_ids,
+                        reuse_open_pending=True,
+                        max_per_hour=self.settings.handoff_max_per_hour,
+                        duplicate_cooldown_seconds=self.settings.handoff_duplicate_reply_cooldown_seconds,
                     )
                     handoff_id = str(ho["id"])
-                    answer = f"{DIRECT_HUMAN_HANDOFF_REPLY} (Mã yêu cầu: {handoff_id})."
+                    ho_is_dup = bool(ho.get("duplicate"))
+                    ho_rate_limited = bool(ho.get("rate_limited"))
+                    ho_spam_throttled = bool(ho.get("spam_throttled"))
+                    if ho_rate_limited:
+                        answer = (
+                            "Dạ anh/chị đã gửi nhiều yêu cầu hỗ trợ trong thời gian ngắn. "
+                            "Yêu cầu của anh/chị đã được ghi nhận, vui lòng chờ nhân viên liên hệ "
+                            "hoặc gọi Hotline CSKH 0258.222.6999 / PKD 0833.41.6868 nếu cần hỗ trợ gấp ạ."
+                        )
+                    elif ho_is_dup and ho_spam_throttled and clean_conv_id.startswith("fb:"):
+                        answer = ""
+                    elif ho_is_dup:
+                        answer = (
+                            "Dạ yêu cầu hỗ trợ của anh/chị vẫn đang được chuyển cho nhân viên tiếp nhận ạ. "
+                            "Nếu cần hỗ trợ gấp, anh/chị có thể gọi trực tiếp Hotline CSKH 0258.222.6999 hoặc PKD 0833.41.6868; "
+                            "trong lúc chờ em vẫn có thể tư vấn sản phẩm, giá và chính sách giúp anh/chị nhé!"
+                        )
+                    else:
+                        answer = DIRECT_HUMAN_HANDOFF_REPLY
                 except Exception:
                     ho_error = "handoff_db_error"
                     logger.exception(
@@ -1721,28 +2336,34 @@ class ChatService:
                         "Dạ hiện hệ thống chuyển tiếp nhân viên đang gặp trục trặc tạm thời nên em chưa tạo được phiếu hỗ trợ. "
                         "Quý khách vui lòng thử lại sau giây lát hoặc liên hệ trực tiếp hotline của DT Food ạ."
                     )
-                self.escalation_service.record_escalation(
-                    team_id=team_id,
-                    user_id=clean_user_id,
-                    conversation_id=clean_conv_id,
-                    reason=escalation_reason,
-                    customer_message=clean_question,
-                    recent_rows=recent_rows,
-                )
-                self.db.append_message(
+                if not ho_is_dup:
+                    self.escalation_service.record_escalation(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        reason=escalation_reason,
+                        customer_message=clean_question,
+                        recent_rows=recent_rows,
+                        handoff_id=handoff_id,
+                    )
+                saved_user_ho = self.db.append_message(
                     team_id=team_id,
                     user_id=clean_user_id,
                     conversation_id=clean_conv_id,
                     role="user",
                     content=clean_question,
                 )
-                saved_assistant = self.db.append_message(
-                    team_id=team_id,
-                    user_id=clean_user_id,
-                    conversation_id=clean_conv_id,
-                    role="assistant",
-                    content=answer,
-                )
+                if answer:
+                    saved_assistant = self.db.append_message(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        role="assistant",
+                        content=answer,
+                    )
+                    resp_created_at = saved_assistant["created_at"]
+                else:
+                    resp_created_at = saved_user_ho["created_at"]
                 _record_metric(error_type=ho_error)
                 return ChatResponse(
                     user_id=clean_user_id,
@@ -1753,7 +2374,144 @@ class ChatService:
                     escalated=True,
                     escalation_reason=escalation_reason,
                     handoff_id=handoff_id,
-                    created_at=saved_assistant["created_at"],
+                    handoff_status="pending_agent" if handoff_id else None,
+                    created_at=resp_created_at,
+                )
+
+            multi_addr_mode = self._detect_multi_address_order_mode(clean_question)
+            if multi_addr_mode == "handoff":
+                escalation_reason = REASON_HUMAN_REQUEST
+                ho_error = None
+                handoff_id = None
+                ho_is_dup = False
+                answer = (
+                    "Dạ với đơn quà biếu hoặc đơn giao theo danh sách nhiều địa chỉ, "
+                    "để tránh nhầm người nhận và hỗ trợ tối ưu phí vận chuyển, em đã ghi nhận yêu cầu "
+                    "và chuyển cho nhân viên DT Food trực tiếp hỗ trợ lên đơn cho anh/chị ạ. "
+                    "Anh/chị có thể gửi sẵn danh sách (tên, SĐT, địa chỉ, sản phẩm từng nơi) tại đây "
+                    "hoặc liên hệ nhanh PKD 0833.41.6868 nhé ạ!"
+                )
+                try:
+                    ho = self.handoff_service.create_handoff(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        customer_need=clean_question,
+                        reason="Khách hàng cần lên đơn giao danh sách nhiều địa chỉ",
+                        related_products=[],
+                        confirmed_info=[],
+                        open_questions=[],
+                        idempotency_key=event_id,
+                        event_ids=event_ids,
+                        reuse_open_pending=True,
+                        max_per_hour=self.settings.handoff_max_per_hour,
+                        duplicate_cooldown_seconds=self.settings.handoff_duplicate_reply_cooldown_seconds,
+                    )
+                    handoff_id = str(ho["id"])
+                    ho_is_dup = bool(ho.get("duplicate"))
+                    ho_rate_limited = bool(ho.get("rate_limited"))
+                    ho_spam_throttled = bool(ho.get("spam_throttled"))
+                    if ho_rate_limited:
+                        answer = (
+                            "Dạ anh/chị đã gửi nhiều yêu cầu hỗ trợ trong thời gian ngắn. "
+                            "Yêu cầu của anh/chị đã được ghi nhận, vui lòng chờ nhân viên liên hệ "
+                            "hoặc gọi Hotline CSKH 0258.222.6999 / PKD 0833.41.6868 nếu cần hỗ trợ gấp ạ."
+                        )
+                    elif ho_is_dup and ho_spam_throttled and clean_conv_id.startswith("fb:"):
+                        answer = ""
+                    elif ho_is_dup:
+                        answer = (
+                            "Dạ yêu cầu lên đơn nhiều địa chỉ của anh/chị vẫn đang được chuyển cho nhân viên tiếp nhận ạ. "
+                            "Nếu cần hỗ trợ gấp, anh/chị có thể gọi trực tiếp Hotline CSKH 0258.222.6999 hoặc PKD 0833.41.6868 nhé ạ!"
+                        )
+                except Exception:
+                    ho_error = "handoff_db_error"
+                    logger.exception(
+                        "Failed persisting handoff_requests for multi-address order team=%s user=%s conv=%s",
+                        team_id,
+                        clean_user_id,
+                        clean_conv_id,
+                    )
+                    answer = (
+                        "Dạ hiện hệ thống chuyển tiếp nhân viên đang gặp trục trặc tạm thời nên em chưa tạo được phiếu hỗ trợ. "
+                        "Quý khách vui lòng thử lại sau giây lát hoặc liên hệ trực tiếp PKD 0833.41.6868 của DT Food ạ."
+                    )
+                if not ho_is_dup:
+                    self.escalation_service.record_escalation(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        reason=escalation_reason,
+                        customer_message=clean_question,
+                        recent_rows=recent_rows,
+                        handoff_id=handoff_id,
+                    )
+                saved_user_ma = self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="user",
+                    content=clean_question,
+                )
+                if answer:
+                    saved_assistant_ma = self.db.append_message(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        role="assistant",
+                        content=answer,
+                    )
+                    resp_created_at = saved_assistant_ma["created_at"]
+                else:
+                    resp_created_at = saved_user_ma["created_at"]
+                _record_metric(error_type=ho_error)
+                return ChatResponse(
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    team_id=team_id,
+                    answer=answer,
+                    sources=[],
+                    escalated=True,
+                    escalation_reason=escalation_reason,
+                    handoff_id=handoff_id,
+                    handoff_status="pending_agent" if handoff_id else None,
+                    created_at=resp_created_at,
+                )
+
+            if multi_addr_mode == "sequential":
+                seq_answer = (
+                    "Dạ DT Food hỗ trợ giao nhiều địa chỉ hoàn toàn được ạ! "
+                    "Để đảm bảo đúng người nhận, đúng địa chỉ và chính xác phí giao hàng cho từng điểm, "
+                    "em xin phép hỗ trợ anh/chị chốt lần lượt từng đơn một "
+                    "(xong đơn địa chỉ 1 rồi em lên tiếp đơn địa chỉ 2 — mỗi đơn sẽ có mã riêng ạ).\n\n"
+                    "Anh/chị nhắn giúp em thông tin Đơn 1 trước nhé (sản phẩm, số lượng, tên người nhận, SĐT, "
+                    "địa chỉ và hình thức thanh toán COD/chuyển khoản). "
+                    "Hoặc nếu anh/chị có danh sách nhiều địa chỉ biếu tặng muốn gửi một lần, "
+                    'chỉ cần nhắn "gặp nhân viên" để nhân viên DT Food tiếp nhận xử lý trực tiếp giúp mình ạ!'
+                )
+                self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="user",
+                    content=clean_question,
+                )
+                saved_seq = self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="assistant",
+                    content=seq_answer,
+                )
+                _record_metric(model_name="multi_address_order_guide")
+                return ChatResponse(
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    team_id=team_id,
+                    answer=seq_answer,
+                    sources=[],
+                    escalated=False,
+                    created_at=saved_seq["created_at"],
                 )
 
             history_messages: list[HumanMessage | AIMessage] = []
@@ -1781,13 +2539,60 @@ class ChatService:
                             content = self._strip_redundant_greeting_prefix(content)
                     history_messages.append(AIMessage(content=content))
 
+            # Sliding window: keep last 4 full turns (up to 8 messages) to save prompt tokens
+            if len(history_messages) > 8:
+                history_messages = history_messages[-8:]
+
+            session_id = SessionStateManager.make_session_id(clean_user_id, clean_conv_id)
+            try:
+                session_state: SessionState | None = self.session_state_manager.get_state(
+                    team_id, session_id
+                )
+            except Exception:
+                session_state = None
+
+            small_talk_kind_early = self._classify_small_talk(clean_question)
+            has_order_signal_early = self._has_order_or_validation_intent(
+                clean_question, history_messages
+            )
+            turn_analysis = TurnAnalyzer.analyze(
+                clean_question,
+                session_state=session_state,
+                history_messages=history_messages,
+                has_order_tool_signal=has_order_signal_early,
+                is_small_talk=(small_talk_kind_early is not None),
+                use_llm_router=bool(self.settings.use_llm_router),
+                llm_factory=self._get_router_llm_factory(),
+                timeout_seconds=float(self.settings.llm_router_timeout_seconds or 4.5),
+            )
+            effective_query = turn_analysis.standalone_query or clean_question
+            turn_llm_calls = 1 + (1 if turn_analysis.used_llm else 0)
+            llm_diag: dict[str, Any] = {}
+
             composed_prompt = self._compose_modular_prompt(
                 team_id=team_id,
                 is_brand_new=is_brand_new,
                 greeting_already_sent=greeting_already_sent,
-                clean_question=clean_question,
+                clean_question=effective_query,
                 history_messages=history_messages,
+                intents=turn_analysis.intents,
+                interaction_mode=turn_analysis.interaction_mode,
+                session_state=session_state,
             )
+            if active_ho is not None and active_ho.get("status") == "pending_agent":
+                composed_prompt = (
+                    f"{composed_prompt}\n\n"
+                    "# TRẠNG THÁI CHỜ NHÂN VIÊN\n\n"
+                    f"Mã yêu cầu: {active_ho['id']}\n"
+                    "Trạng thái: pending_agent\n"
+                    "Nhân viên: Chưa có nhân viên tiếp nhận.\n\n"
+                    "Quy tắc:\n"
+                    "- Không được nói rằng nhân viên đã kết nối hoặc đã tiếp nhận.\n"
+                    "- Được tiếp tục tư vấn sản phẩm và chính sách.\n"
+                    "- Được hỗ trợ khách tạo đơn trong phạm vi cho phép.\n"
+                    "- Không được tự đóng yêu cầu hỗ trợ.\n"
+                    "- Khi khách hỏi trạng thái, phải thông báo đúng trạng thái thực tế và mã yêu cầu trên."
+                )
 
             small_talk_kind = self._classify_small_talk(clean_question)
             is_phone_only = self._is_phone_only_message(clean_question)
@@ -1862,6 +2667,13 @@ class ChatService:
                             addr = str(args.get("address", "")).strip()
                             pay = str(args.get("payment_method", "")).strip() or "Theo thỏa thuận"
                             total = str(args.get("total_amount", "")).strip()
+                            pay_ascii = strip_vietnamese_accents(pay).lower()
+                            bank_transfer_note = (
+                                "\nVì anh/chị chọn hình thức Chuyển khoản, nhân viên DT Food sẽ trực tiếp gửi đúng thông tin "
+                                "tài khoản ngân hàng xác nhận cho anh/chị để đảm bảo an toàn giao dịch ạ."
+                                if ("chuyen khoan" in pay_ascii or pay_ascii == "ck")
+                                else ""
+                            )
                             confirm_answer = (
                                 "Dạ em đã ghi nhận đơn hàng của anh/chị vào hệ thống thành công rồi ạ!\n\n"
                                 f"- Sản phẩm: {prod} (SL: {qty})\n"
@@ -1869,7 +2681,8 @@ class ChatService:
                                 f"- Địa chỉ: {addr}\n"
                                 f"- Thanh toán: {pay}\n"
                                 f"- Tổng tiền: {total}\n\n"
-                                "Nhân viên Siêu Thị DT sẽ sớm liên hệ xác nhận và giao hàng cho anh/chị. "
+                                "Nhân viên Siêu Thị DT sẽ sớm liên hệ xác nhận và giao hàng cho anh/chị."
+                                f"{bank_transfer_note} "
                                 "Em cảm ơn anh/chị đã tin tưởng ủng hộ shop ạ!"
                             )
                         elif tool_output.startswith("LỖI HỆ THỐNG"):
@@ -2135,8 +2948,44 @@ class ChatService:
                 pre_retrieved_text = ""
                 normalized_initial_queries: set[str] = set()
             else:
-                # Check active order draft & resolve short contextual replies before overwriting product context
+                # Check active order draft & fast-path explicit order cancellation (0 LLM call, < 1s)
                 active_draft = self.order_draft_service.get_draft(team_id, clean_user_id, clean_conv_id)
+                if active_draft is not None and self._is_order_draft_cancel_request(clean_question):
+                    self.order_draft_service.close_draft(
+                        team_id, clean_user_id, clean_conv_id, status="cancelled"
+                    )
+                    cancel_reply = (
+                        "Dạ vâng, em đã hủy đơn hàng nháp này và không lên đơn cho anh/chị ạ. "
+                        "Khi nào anh/chị cần đặt lại hoặc cần tư vấn thêm sản phẩm khác, cứ nhắn em nhé!"
+                    )
+                    self.db.append_message(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        role="user",
+                        content=clean_question,
+                    )
+                    saved_cancel = self.db.append_message(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        role="assistant",
+                        content=cancel_reply,
+                    )
+                    _record_metric(
+                        provider="none",
+                        model_name="order_draft_cancel_fastpath",
+                        order_status="cancelled",
+                        calls_per_turn=0,
+                    )
+                    return ChatResponse(
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        team_id=team_id,
+                        answer=cancel_reply,
+                        sources=[],
+                        created_at=saved_cancel["created_at"],
+                    )
                 short_reply_res = (
                     OrderDraftService.resolve_short_reply(
                         clean_question,
@@ -2166,20 +3015,35 @@ class ChatService:
                         conv_ctx = self.context_manager.get_context(
                             team_id, clean_user_id, clean_conv_id
                         )
-                        if requested_qty is None and conv_ctx:
-                            for pq in conv_ctx.get("pending_questions", []) or []:
-                                if str(pq).startswith("qty:"):
-                                    try:
-                                        requested_qty = int(str(pq).split(":", 1)[1])
-                                    except ValueError:
-                                        pass
-                                    break
+                        explicit_turn_qty = requested_qty
                         if not short_reply_res.get("matched") and not is_slot_filling:
                             pu_res = self.product_understanding.understand(
                                 team_id=team_id,
-                                query=clean_question,
+                                query=effective_query,
                                 conversation_context=conv_ctx,
                             )
+                            # Inherit prior turn qty ONLY when clarifying an ambiguous/missing_context turn
+                            # or continuing the exact same product (never bleed qty across a product switch).
+                            if requested_qty is None and conv_ctx:
+                                prior_sel_id = str(conv_ctx.get("selected_product_id") or "")
+                                prior_state = str(conv_ctx.get("last_interaction_state") or "")
+                                cur_matched_id = (
+                                    pu_res.matched_product.product_id
+                                    if (pu_res is not None and pu_res.matched_product is not None)
+                                    else ""
+                                )
+                                can_inherit_qty = (
+                                    prior_state in {"ambiguous", "missing_context"}
+                                    or (bool(prior_sel_id) and prior_sel_id == cur_matched_id)
+                                )
+                                if can_inherit_qty:
+                                    for pq in conv_ctx.get("pending_questions", []) or []:
+                                        if str(pq).startswith("qty:"):
+                                            try:
+                                                requested_qty = int(str(pq).split(":", 1)[1])
+                                            except ValueError:
+                                                pass
+                                            break
                             new_intent = ConversationContextManager.detect_intent(clean_question)
                             new_topic = (
                                 pu_res.matched_product.name
@@ -2190,23 +3054,43 @@ class ChatService:
                                     or clean_question[:80]
                                 )
                             )
-                            new_selected = (
+                            is_desc_only_match = bool(
+                                pu_res.matched_product is not None
+                                and pu_res.matched_product.matched_reasons
+                                and all(r.startswith("desc_tokens:") for r in pu_res.matched_product.matched_reasons)
+                            )
+                            new_selected: str | None = (
                                 pu_res.matched_product.product_id
-                                if pu_res.status == "matched" and pu_res.matched_product is not None
-                                else ""
+                                if (
+                                    pu_res.status == "matched"
+                                    and pu_res.matched_product is not None
+                                    and not is_desc_only_match
+                                )
+                                else None
+                            )
+                            new_mentioned = (
+                                []
+                                if (pu_res.status == "not_found_in_verified_catalog" or is_desc_only_match)
+                                else [c.product_id for c in pu_res.candidates[:3]]
                             )
                             pending_q_list: list[str] = []
                             if pu_res.clarification_question:
                                 pending_q_list.append(pu_res.clarification_question)
-                            if requested_qty is not None and requested_qty > 0:
+                            if explicit_turn_qty is not None and explicit_turn_qty > 0:
+                                pending_q_list.append(f"qty:{explicit_turn_qty}")
+                            elif (
+                                requested_qty is not None
+                                and requested_qty > 0
+                                and pu_res.status in {"ambiguous", "missing_context"}
+                            ):
                                 pending_q_list.append(f"qty:{requested_qty}")
                             self.context_manager.update_context(
                                 team_id,
                                 clean_user_id,
                                 clean_conv_id,
                                 current_intent=new_intent,
-                                current_topic=new_topic,
-                                mentioned_products=[c.product_id for c in pu_res.candidates[:3]],
+                                current_topic=new_topic if new_mentioned else None,
+                                mentioned_products=new_mentioned,
                                 selected_product_id=new_selected,
                                 pending_questions=pending_q_list,
                                 summary=f"{pu_res.status}: {new_topic}",
@@ -2228,11 +3112,11 @@ class ChatService:
                     has_order_intent=has_order_intent or is_slot_filling,
                 )
 
-                # Retrieve against the current question (enriched with resolved product or recent context).
-                retrieval_query = self._build_retrieval_query(clean_question, history_messages)
+                # Retrieve against the rewritten standalone query (enriched with resolved product or recent context).
+                retrieval_query = self._build_retrieval_query(effective_query, history_messages)
                 if pu_res is not None and pu_res.status == "matched" and pu_res.matched_product is not None:
                     mp = pu_res.matched_product
-                    retrieval_query = f"{clean_question} | {mp.name} {mp.sku or ''}".strip()
+                    retrieval_query = f"{effective_query} | {mp.name} {mp.sku or ''}".strip()
 
                 retrieved_docs = self.rag_service.search(
                     team_id,
@@ -2278,21 +3162,23 @@ class ChatService:
                 if pu_res is not None:
                     decision_res = self.decision_engine.decide(
                         team_id=team_id,
-                        query=clean_question,
+                        query=effective_query,
                         pu_res=pu_res,
                         conv_ctx=conv_ctx,
                         rag_docs=retrieved_docs,
                         requested_quantity=requested_qty,
+                        session_state=session_state,
                     )
                 else:
-                    needs = ResponseDecisionEngine._detect_query_needs(clean_question)
-                    if needs["wants_human"] or needs["is_complaint"]:
+                    needs = ResponseDecisionEngine._detect_query_needs(effective_query)
+                    if needs["wants_human"] or needs["is_complaint"] or needs["wants_bank_transfer_details"]:
                         decision_res = self.decision_engine.decide(
                             team_id=team_id,
-                            query=clean_question,
+                            query=effective_query,
                             pu_res=None,
                             conv_ctx=None,
                             rag_docs=retrieved_docs,
+                            session_state=session_state,
                         )
 
                 if decision_res is not None and decision_res.decision == "HANDOFF":
@@ -2306,6 +3192,9 @@ class ChatService:
 
                     ho_error: str | None = None
                     handoff_id: str | None = None
+                    ho_is_dup = False
+                    ho_rate_limited = False
+                    ho_spam_throttled = False
                     try:
                         ho = self.handoff_service.create_handoff(
                             team_id=team_id,
@@ -2318,17 +3207,34 @@ class ChatService:
                             open_questions=decision_res.missing_information,
                             idempotency_key=event_id,
                             event_ids=event_ids,
+                            reuse_open_pending=True,
+                            max_per_hour=self.settings.handoff_max_per_hour,
+                            duplicate_cooldown_seconds=self.settings.handoff_duplicate_reply_cooldown_seconds,
                         )
                         handoff_id = str(ho["id"])
-                        handoff_answer = (
-                            f"{decision_res.controlled_fallback_reply} "
-                            f"(Mã yêu cầu: {handoff_id})."
-                        )
-                        is_ho_safe, guarded_ho = ResponseDecisionEngine.validate_llm_reply(
-                            handoff_answer, decision_res, query=clean_question
-                        )
-                        if not is_ho_safe:
-                            handoff_answer = f"{guarded_ho} (Mã yêu cầu: {ho['id']})."
+                        ho_is_dup = bool(ho.get("duplicate"))
+                        ho_rate_limited = bool(ho.get("rate_limited"))
+                        ho_spam_throttled = bool(ho.get("spam_throttled"))
+                        if ho_rate_limited:
+                            handoff_answer = (
+                                "Dạ anh/chị đã gửi nhiều yêu cầu hỗ trợ trong thời gian ngắn. "
+                                "Yêu cầu của anh/chị đã được ghi nhận, vui lòng chờ nhân viên liên hệ "
+                                "hoặc gọi Hotline CSKH 0258.222.6999 / PKD 0833.41.6868 nếu cần hỗ trợ gấp ạ."
+                            )
+                        elif ho_is_dup and ho_spam_throttled and clean_conv_id.startswith("fb:"):
+                            handoff_answer = ""
+                        elif ho_is_dup:
+                            handoff_answer = (
+                                "Dạ yêu cầu hỗ trợ của anh/chị vẫn đang được chuyển cho nhân viên kiểm tra ạ. "
+                                "Anh/chị vui lòng chờ nhân viên phản hồi hoặc liên hệ nhanh Hotline CSKH 0258.222.6999 / PKD 0833.41.6868 nhé ạ."
+                            )
+                        else:
+                            handoff_answer = decision_res.controlled_fallback_reply
+                            is_ho_safe, guarded_ho = ResponseDecisionEngine.validate_llm_reply(
+                                handoff_answer, decision_res, query=clean_question
+                            )
+                            if not is_ho_safe:
+                                handoff_answer = guarded_ho
                     except Exception:
                         ho_error = "handoff_db_error"
                         logger.exception(
@@ -2348,30 +3254,37 @@ class ChatService:
                         if ("khiếu nại" in reason_text or "sự cố" in reason_text)
                         else REASON_HUMAN_REQUEST
                     )
-                    handoff_answer = ensure_escalation_notice(handoff_answer, esc_reason)
-                    self.escalation_service.record_escalation(
-                        team_id=team_id,
-                        user_id=clean_user_id,
-                        conversation_id=clean_conv_id,
-                        reason=esc_reason,
-                        customer_message=clean_question,
-                        recent_rows=recent_rows,
-                    )
+                    if handoff_answer and not ho_rate_limited and not ho_is_dup:
+                        handoff_answer = ensure_escalation_notice(handoff_answer, esc_reason)
+                    if not ho_is_dup:
+                        self.escalation_service.record_escalation(
+                            team_id=team_id,
+                            user_id=clean_user_id,
+                            conversation_id=clean_conv_id,
+                            reason=esc_reason,
+                            customer_message=clean_question,
+                            recent_rows=recent_rows,
+                            handoff_id=handoff_id,
+                        )
 
-                    self.db.append_message(
+                    saved_user_ho = self.db.append_message(
                         team_id=team_id,
                         user_id=clean_user_id,
                         conversation_id=clean_conv_id,
                         role="user",
                         content=clean_question,
                     )
-                    saved_assistant = self.db.append_message(
-                        team_id=team_id,
-                        user_id=clean_user_id,
-                        conversation_id=clean_conv_id,
-                        role="assistant",
-                        content=handoff_answer,
-                    )
+                    if handoff_answer:
+                        saved_assistant = self.db.append_message(
+                            team_id=team_id,
+                            user_id=clean_user_id,
+                            conversation_id=clean_conv_id,
+                            role="assistant",
+                            content=handoff_answer,
+                        )
+                        resp_created_at = saved_assistant["created_at"]
+                    else:
+                        resp_created_at = saved_user_ho["created_at"]
                     _record_metric(error_type=ho_error)
                     return ChatResponse(
                         user_id=clean_user_id,
@@ -2383,11 +3296,12 @@ class ChatService:
                             else None
                         ),
                         answer=handoff_answer,
-                        sources=sources,
+                        sources=[],
                         escalated=True,
                         escalation_reason=esc_reason,
                         handoff_id=handoff_id,
-                        created_at=saved_assistant["created_at"],
+                        handoff_status="pending_agent" if handoff_id else None,
+                        created_at=resp_created_at,
                     )
 
                 consultation_suffix = ""
@@ -2421,20 +3335,26 @@ class ChatService:
                         f"{decision_block}"
                     )
                     grounded_prompt = f"{grounded_prompt}\n\n{consultation_suffix}"
+                if team_id == self.settings.default_team_id:
+                    grounded_prompt = append_tail_constraints(grounded_prompt)
                 pre_retrieved_text = self._format_docs(
                     retrieved_docs,
                     self.settings.rag_max_context_chars,
                 )
                 normalized_initial_queries = {
                     clean_question.lower(),
+                    effective_query.lower(),
                     retrieval_query.lower(),
                 }
 
+            # When LLM_SINGLE_PASS_INFO_RAG is enabled, non-confirmation slot-filling turns already have
+            # deterministic OrderDraft + phone/address validation notes in grounded_prompt, so direct RAG
+            # avoids slow multi-hop tool_calling timeouts (e.g. 61.8s on invalid sample phone S3_T2).
             use_single_pass_info = (
                 self.settings.llm_single_pass_info_rag
                 and not is_phone_only
                 and not is_order_confirm
-                and not self._has_order_or_validation_intent(clean_question, history_messages)
+                and (not turn_analysis.requires_order_tool or bool(active_draft))
             )
 
             used_provider = self.settings.llm_provider
@@ -2444,11 +3364,17 @@ class ChatService:
 
             try:
                 if self.settings.llm_use_tool_calling and not use_single_pass_info:
+                    tool_budget_seconds = 20.0
+                    tool_deadline = time.monotonic() + tool_budget_seconds
+
                     @tool
                     def search_team_knowledge(query: str) -> str:
                         """Tra cứu thông tin sản phẩm, giá bán, quy cách, FAQ và chính sách từ kho kiến thức của đội ngũ."""
                         cleaned_tool_query = query.strip()
-                        if cleaned_tool_query.lower() in normalized_initial_queries:
+                        if (
+                            time.monotonic() >= tool_deadline
+                            or cleaned_tool_query.lower() in normalized_initial_queries
+                        ):
                             return (
                                 pre_retrieved_text
                                 or "Không tìm thấy thông tin phù hợp trong kho kiến thức."
@@ -2485,7 +3411,7 @@ class ChatService:
                         )
                         result = agent.invoke(
                             {"messages": hist + [HumanMessage(content=clean_question)]},
-                            config={"recursion_limit": 12},
+                            config={"recursion_limit": 6},
                         )
                         messages = result.get("messages", []) if isinstance(result, dict) else []
                         return _extract_text(messages[-1].content) if messages else ""
@@ -2495,6 +3421,7 @@ class ChatService:
                             _run_agent_candidate,
                             require_tools=True,
                             side_effect_committed=lambda: order_committed[0],
+                            max_total_seconds=tool_budget_seconds,
                         )
                         used_provider = route_res.provider_name
                         used_model = route_res.model_name
@@ -2531,6 +3458,7 @@ class ChatService:
                                     seen_source_ids=seen_source_ids,
                                     retrieved_docs=retrieved_docs,
                                     prompt_already_grounded=True,
+                                    diagnostics_out=llm_diag,
                                 ),
                                 require_tools=False,
                             )
@@ -2564,6 +3492,7 @@ class ChatService:
                                     top_k=min(3, self.settings.rag_top_k),
                                     max_chars=min(2000, self.settings.rag_max_context_chars),
                                     max_tokens_override=450,
+                                    diagnostics_out=llm_diag,
                                 ),
                                 require_tools=False,
                             )
@@ -2590,6 +3519,7 @@ class ChatService:
                                     seen_source_ids=seen_source_ids,
                                     retrieved_docs=retrieved_docs,
                                     prompt_already_grounded=True,
+                                    diagnostics_out=llm_diag,
                                 ),
                                 require_tools=False,
                             )
@@ -2628,9 +3558,17 @@ class ChatService:
                             model=cand.get_model(),
                             team_id=team_id,
                             composed_prompt=(
-                                f"{composed_prompt}\n\n{consultation_suffix}"
-                                if (reduce_ctx and consultation_suffix)
-                                else (composed_prompt if reduce_ctx else grounded_prompt)
+                                append_tail_constraints(
+                                    f"{composed_prompt}\n\n{consultation_suffix}"
+                                    if (reduce_ctx and consultation_suffix)
+                                    else (composed_prompt if reduce_ctx else grounded_prompt)
+                                )
+                                if team_id == self.settings.default_team_id
+                                else (
+                                    f"{composed_prompt}\n\n{consultation_suffix}"
+                                    if (reduce_ctx and consultation_suffix)
+                                    else (composed_prompt if reduce_ctx else grounded_prompt)
+                                )
                             ),
                             history_messages=history_messages[-6:] if reduce_ctx else history_messages,
                             clean_question=clean_question,
@@ -2643,6 +3581,7 @@ class ChatService:
                                 else self.settings.rag_max_context_chars
                             ),
                             prompt_already_grounded=(not reduce_ctx),
+                            diagnostics_out=llm_diag,
                         ),
                         require_tools=False,
                     )
@@ -2659,13 +3598,37 @@ class ChatService:
                     clean_conv_id,
                 )
                 _record_metric(error_type=classify_llm_error(exc).category)
+                busy_answer = "Dạ hiện hệ thống bên em đang bận một chút, anh/chị vui lòng thử lại sau giây lát nhé!"
+                created_at = utc_now_iso()
+                try:
+                    self.db.append_message(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        role="user",
+                        content=clean_question,
+                    )
+                    saved_fallback = self.db.append_message(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        role="assistant",
+                        content=busy_answer,
+                    )
+                    created_at = saved_fallback["created_at"]
+                except Exception:
+                    logger.exception(
+                        "Failed persisting fallback chat history after LLM error team=%s conv=%s",
+                        team_id,
+                        clean_conv_id,
+                    )
                 return ChatResponse(
                     user_id=clean_user_id,
                     conversation_id=clean_conv_id,
                     team_id=team_id,
-                    answer="Dạ hiện hệ thống bên em đang bận một chút, anh/chị vui lòng thử lại sau giây lát nhé!",
+                    answer=busy_answer,
                     sources=sources,
-                    created_at=utc_now_iso(),
+                    created_at=created_at,
                 )
 
             if (
@@ -2695,6 +3658,7 @@ class ChatService:
                             seen_source_ids=seen_source_ids,
                             retrieved_docs=retrieved_docs,
                             prompt_already_grounded=True,
+                            diagnostics_out=llm_diag,
                         )
                         if retried and not self._is_pure_greeting_or_intro_block(retried):
                             answer = retried
@@ -2725,17 +3689,102 @@ class ChatService:
                     reason=escalation_reason,
                     customer_message=clean_question,
                     recent_rows=recent_rows,
+                    handoff_id=(str(active_ho["id"]) if active_ho else None),
+                )
+
+            if answer and self._is_truncated_reply(answer, llm_diag.get("finish_reason")):
+                logger.warning(
+                    "Detected truncated reply (model=%s finish_reason=%s reasoning_tokens=%s); retrying or falling back",
+                    used_model,
+                    llm_diag.get("finish_reason"),
+                    llm_diag.get("reasoning_tokens"),
+                )
+                repaired_trunc = ""
+                try:
+                    alt_cands = [
+                        c for c in router.select_candidates(require_tools=False)
+                        if c.model_name != used_model
+                    ]
+                    if alt_cands:
+                        alt_cand = alt_cands[0]
+                        alt_diag: dict[str, Any] = {}
+                        cand_reply = self._invoke_direct_rag(
+                            model=alt_cand.get_model(),
+                            team_id=team_id,
+                            composed_prompt=grounded_prompt,
+                            history_messages=history_messages[-6:],
+                            clean_question=clean_question,
+                            sources=sources,
+                            seen_source_ids=seen_source_ids,
+                            retrieved_docs=retrieved_docs,
+                            prompt_already_grounded=True,
+                            diagnostics_out=alt_diag,
+                        )
+                        if cand_reply and not self._is_truncated_reply(cand_reply, alt_diag.get("finish_reason")):
+                            repaired_trunc = cand_reply
+                            used_model = alt_cand.model_name
+                            used_provider = alt_cand.provider_name
+                            used_fallback = True
+                            llm_diag.clear()
+                            llm_diag.update(alt_diag)
+                except Exception:
+                    logger.warning("Truncation retry on fallback candidate failed", exc_info=True)
+                answer = repaired_trunc or ResponseGuardrail.build_intent_aware_fallback(
+                    intents=turn_analysis.intents,
+                    decision=decision_res,
+                    query=effective_query,
                 )
 
             if not answer:
-                answer = "Dạ anh/chị nhắn lại giúp em thông tin vừa rồi với ạ!"
+                answer = ResponseGuardrail.build_intent_aware_fallback(
+                    intents=turn_analysis.intents,
+                    decision=decision_res,
+                    query=effective_query,
+                )
 
             if decision_res is not None:
                 is_safe, guarded_answer = ResponseDecisionEngine.validate_llm_reply(
-                    answer, decision_res, query=clean_question
+                    answer, decision_res, query=effective_query
                 )
-                if not is_safe:
+                if not is_safe or guarded_answer != answer:
                     answer = guarded_answer
+
+            # Fencing re-check: if a staff member accepted takeover while LLM was generating,
+            # persist ONLY the customer message and suppress the AI reply.
+            try:
+                post_ho = self.handoff_service.get_active_handoff(
+                    team_id,
+                    clean_user_id,
+                    clean_conv_id,
+                )
+            except Exception:
+                post_ho = None
+            if post_ho is not None and post_ho.get("status") == "accepted":
+                saved_user = self.db.append_message(
+                    team_id=team_id,
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    role="user",
+                    content=clean_question,
+                )
+                _record_metric(
+                    provider=used_provider,
+                    model_name=used_model,
+                    fallback_used=used_fallback,
+                    error_type="handoff_takeover_suppressed",
+                )
+                return ChatResponse(
+                    user_id=clean_user_id,
+                    conversation_id=clean_conv_id,
+                    team_id=team_id,
+                    answer="",
+                    sources=[],
+                    escalated=True,
+                    handoff_id=str(post_ho["id"]),
+                    handoff_status="accepted",
+                    handoff_taken_over=True,
+                    created_at=saved_user["created_at"],
+                )
 
             self.db.append_message(
                 team_id=team_id,
@@ -2777,12 +3826,74 @@ class ChatService:
                 if (is_brand_new and not greeting_already_sent)
                 else None
             )
+            # Update lightweight Stage 2 SessionState (TTL 45m)
+            try:
+                is_general_reset = (
+                    (
+                        not turn_analysis.resolved_skus
+                        and any(
+                            it in {"privacy", "payment_legal_b2b"} for it in turn_analysis.intents
+                        )
+                    )
+                    or (
+                        decision_res is not None
+                        and decision_res.decision == "ASK_CLARIFICATION"
+                        and decision_res.matched_product is None
+                        and not turn_analysis.resolved_skus
+                    )
+                )
+                quoted_fact: dict[str, Any] | None = None
+                if decision_res is not None and decision_res.matched_product is not None:
+                    mp_q = decision_res.matched_product
+                    summary_txt = f"{mp_q.sku or mp_q.name}"
+                    if decision_res.computed_breakdown is not None:
+                        bd_q = decision_res.computed_breakdown
+                        summary_txt += f" SL={bd_q.purchased_quantity} Tổng={bd_q.total_payable_vnd:,}đ"
+                    quoted_fact = {
+                        "sku": mp_q.sku or "",
+                        "summary": summary_txt[:120],
+                    }
+                next_active_skus = (
+                    [decision_res.matched_product.sku]
+                    if (
+                        decision_res is not None
+                        and decision_res.matched_product is not None
+                        and decision_res.matched_product.sku
+                    )
+                    else (turn_analysis.resolved_skus if turn_analysis.resolved_skus else None)
+                )
+                self.session_state_manager.update_state(
+                    team_id,
+                    session_id,
+                    active_skus=None if is_general_reset else next_active_skus,
+                    clear_active_skus=is_general_reset,
+                    customer_segment=turn_analysis.customer_segment,
+                    quoted_fact=quoted_fact,
+                    disclaimers_sent=(
+                        decision_res.source_conflict_types
+                        if (decision_res is not None and decision_res.source_conflict_types)
+                        else None
+                    ),
+                )
+            except Exception:
+                logger.debug("SessionState update skipped", exc_info=True)
+
             _record_metric(
                 provider=used_provider,
                 model_name=used_model,
                 fallback_used=used_fallback,
                 error_type=used_error_type,
                 order_status="confirmed" if order_committed[0] else None,
+                calls_per_turn=turn_llm_calls,
+                prompt_tokens=llm_diag.get("prompt_tokens"),
+                completion_tokens=llm_diag.get("completion_tokens"),
+                total_tokens=llm_diag.get("total_tokens"),
+                system_prompt_tokens=(
+                    llm_diag.get("system_prompt_tokens")
+                    or _estimate_tokens(grounded_prompt)
+                ),
+                reasoning_tokens=llm_diag.get("reasoning_tokens"),
+                finish_reason=llm_diag.get("finish_reason"),
             )
             return ChatResponse(
                 user_id=clean_user_id,

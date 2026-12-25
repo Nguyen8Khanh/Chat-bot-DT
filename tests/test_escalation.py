@@ -289,7 +289,7 @@ def test_layer1_direct_human_request_skips_llm_and_persists(
         assert data["answer"].startswith(DIRECT_HUMAN_HANDOFF_REPLY)
         assert data["handoff_id"] is not None
         assert data["handoff_id"].startswith("HO-")
-        assert f"(Mã yêu cầu: {data['handoff_id']})" in data["answer"]
+        assert "HO-" not in data["answer"]
         assert data["sources"] == []
 
         # LLM was NOT called

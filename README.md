@@ -53,6 +53,15 @@ The service supports both **Groq** (`LLM_PROVIDER=groq`, default) and any **Open
 | `CORS_ORIGINS` | `*` | Comma-separated allowed CORS origins |
 | `WIDGET_VISITOR_RATE_LIMIT_PER_MINUTE` | `30` | Max `/v1/widget/chat` requests per minute per `(widget_key, client_ip)` |
 | `MESSENGER_APP_SECRET` | `""` | Meta App Secret for `X-Hub-Signature-256` webhook verification |
+| `LITESTREAM_ENABLED` | `auto` | SQLite R2 replication mode: `auto` (enables when all required vars are set), `true`, or `false` |
+| `LITESTREAM_BUCKET` | `""` | Cloudflare R2 / S3-compatible bucket name for Litestream backups |
+| `LITESTREAM_ENDPOINT` | `""` | S3-compatible endpoint URL (optional if `R2_ACCOUNT_ID` is set) |
+| `R2_ACCOUNT_ID` | `""` | Raw Cloudflare Account ID only (not the full `https://...r2.cloudflarestorage.com` URL; use `LITESTREAM_ENDPOINT` for a full URL, though full R2 URLs are auto-normalized) |
+| `LITESTREAM_REGION` | `auto` | S3 region (`auto` for Cloudflare R2) |
+| `LITESTREAM_PATH` | `chatbot.db` | Replica object path inside the bucket |
+| `LITESTREAM_ACCESS_KEY_ID` | `""` | R2 / S3 API Access Key ID (Object Read & Write) |
+| `LITESTREAM_SECRET_ACCESS_KEY` | `""` | R2 / S3 API Secret Access Key |
+| `LITESTREAM_SYNC_INTERVAL` | `1s` | Interval for syncing SQLite WAL frames to R2 |
 
 ---
 
@@ -275,9 +284,23 @@ Create a **Web Service** with **Runtime: Docker**, **Instance Type: Free**, **He
 - **Worker endpoints & manual check**:
   - `GET /status` (or `GET /`): returns the worker metadata, configured `target_url`, cron `schedule` (`*/5 * * * *`), and available endpoints.
   - `GET /ping` or `POST /ping`: triggers an immediate keep-alive GET to the target URL with retry and returns HTTP `200` on success (`502` on failure) with ping diagnostics.
-- **Important caveat**: Keep-alive prevents 15-minute idle spin-down (and fits within Render's 750 free hours/month for 1 web service), but Render may still periodically restart or redeploy free containers — its ephemeral disk still resets `/app/storage` on restart/redeploy.
+- **Important caveat**: Keep-alive prevents 15-minute idle spin-down (and fits within Render's 750 free hours/month for 1 web service), though Render may still periodically restart or redeploy free containers. Enabling Litestream + Cloudflare R2 (below) preserves `chatbot.db` across restarts and redeploys; without it, Render's ephemeral disk resets `/app/storage`.
+
+### SQLite Persistence (Litestream + Cloudflare R2, 0 VND)
+1. Create a **Cloudflare R2** bucket (Free tier: 10 GB/month).
+2. Create an **R2 API Token** with **Object Read & Write** permission scoped to that bucket.
+3. Set these Render environment variables (`LITESTREAM_ENABLED=auto` is already configured in `render.yaml`, along with `LITESTREAM_REGION=auto`, `LITESTREAM_PATH=chatbot.db`, and `LITESTREAM_SYNC_INTERVAL=1s`):
+   - `LITESTREAM_BUCKET`
+   - `R2_ACCOUNT_ID` (raw Cloudflare Account ID only, not the full `https://...r2.cloudflarestorage.com` URL; use `LITESTREAM_ENDPOINT` for a full URL, though full R2 URLs in `R2_ACCOUNT_ID` are auto-normalized)
+   - `LITESTREAM_ACCESS_KEY_ID`
+   - `LITESTREAM_SECRET_ACCESS_KEY`
+4. Verify persistence in Render deploy logs and by calling `GET /health/ready` (`checks.litestream.active: true`).
+5. **Restore & local safety notes**:
+   - `RAGService` automatically rebuilds the BM25 + vector index from the restored `chatbot.db`.
+   - Local Docker Compose continues using the `chatbot_storage` volume safely (`-if-db-not-exists` never overwrites an existing local DB).
+   - Avoid writing to the DB during the brief ~2–3s zero-downtime deploy overlap when old and new Render containers run concurrently.
 
 ### Render Runtime Notes
-- **Automatic `$PORT` binding**: Render injects `PORT` (typically `10000`). The `Dockerfile` starts Uvicorn via `sh -c "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips '*'"`, so both Render (`$PORT`) and local Docker (`8000`) work out of the box.
+- **Automatic `$PORT` binding**: Render injects `PORT` (typically `10000`). The container entrypoint (`/app/scripts/docker-entrypoint.sh`) launches Uvicorn with `--host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips '*'`, so both Render (`$PORT`) and local Docker (`8000`) work out of the box (and wraps Uvicorn via `litestream replicate` as PID 1 when Litestream is active).
 - **Low Memory Footprint (< 512 MB RAM)**: Removing `torch`, `sentence-transformers`, `faiss-cpu`, `langchain-community`, and `pandas` keeps image builds fast and runtime RAM well below Render's 512 MB limit. Startup warm-up only loads local disk files (no blocking external API calls), so `/health` passes immediately.
-- **Ephemeral Filesystem & Seeding Knowledge**: Render Free Tier does not include persistent disks — `/app/storage` (SQLite DB and `index.json`) resets on redeploy or cold restart, and `data/` is intentionally excluded from the Docker image. After deploy, seed knowledge via `POST /v1/knowledge` (use `?sync_index=false` for bulk uploads, then call `POST /v1/knowledge/reindex` once at the end), or attach a Render Persistent Disk mounted at `/app/storage` on a paid plan.
+- **Ephemeral Filesystem & Seeding Knowledge**: Render Free Tier has no persistent disk, and `data/` is intentionally excluded from the Docker image. With **Litestream + Cloudflare R2** enabled, `chatbot.db` persists across restarts/redeploys and `RAGService` rebuilds `index.json` + BM25 automatically. Without Litestream, `/app/storage` resets on redeploy or cold restart — re-seed knowledge via `POST /v1/knowledge` (use `?sync_index=false` for bulk uploads, then call `POST /v1/knowledge/reindex` once at the end), or attach a Render Persistent Disk mounted at `/app/storage` on a paid plan.

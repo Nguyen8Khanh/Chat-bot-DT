@@ -268,8 +268,17 @@ def parse_google_credentials_json(raw: str) -> dict[str, Any]:
     except json.JSONDecodeError:
         pass
 
+    if cleaned.startswith("{"):
+        try:
+            parsed = json.loads(cleaned, strict=False)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
     try:
-        decoded = base64.b64decode(cleaned, validate=True).decode("utf-8")
+        b64_compact = "".join(cleaned.split())
+        decoded = base64.b64decode(b64_compact, validate=True).decode("utf-8")
         parsed = json.loads(decoded)
         if isinstance(parsed, dict):
             return parsed
@@ -301,6 +310,23 @@ def _resolve_gspread_credentials(
         return (None, None, "credentials_not_found")
 
     return (None, credentials_path, None)
+
+
+def get_google_sheet_credentials_status(settings: Settings) -> dict[str, Any]:
+    """Return non-sensitive Google Sheet configuration and credentials status."""
+    cred_dict, credentials_path, err = _resolve_gspread_credentials(settings)
+    if cred_dict is not None:
+        source = "env_json"
+    elif credentials_path is not None:
+        source = "file"
+    else:
+        source = "none"
+    return {
+        "sheet_id_configured": bool((settings.google_sheet_id or "").strip()),
+        "configured": bool(err is None),
+        "source": source,
+        "error": err,
+    }
 
 
 def _open_gspread_client(
@@ -387,6 +413,42 @@ SUPPORT_SHEET_HEADERS = [
     "Nội dung & tóm tắt",
     "Trạng thái",
 ]
+
+
+def update_order_status_in_sheet(
+    settings: Settings,
+    *,
+    order_id: str,
+    new_status: str,
+) -> tuple[bool, str | None]:
+    """Best-effort update of column 9 (Trạng thái) on the DonHang sheet matching ``order_id``."""
+    clean_id = (order_id or "").strip()
+    if not settings.enable_google_sheet or not settings.google_sheet_id or not clean_id:
+        return False, None
+    _, credentials_path, err = _resolve_gspread_credentials(settings)
+    if err is not None:
+        return False, err
+    try:
+        sink = GoogleSheetOrderSink(
+            sheet_id=settings.google_sheet_id,
+            credentials_path=str(credentials_path) if credentials_path else "",
+            credentials_json=settings.google_credentials_json,
+        )
+        ws, open_err = sink._open_worksheet()
+        if ws is None:
+            return False, open_err
+        col_idx = sink._find_order_id_col(ws)
+        if col_idx is None or not hasattr(ws, "col_values") or not hasattr(ws, "update_cell"):
+            return False, "MaDonHang column unavailable"
+        values = [str(v).strip() for v in ws.col_values(col_idx)]
+        for row_idx, val in enumerate(values[1:], start=2):
+            if val == clean_id:
+                ws.update_cell(row_idx, 9, new_status)
+                return True, None
+        return False, "order_id not found in sheet"
+    except Exception as exc:
+        logger.warning("Failed updating Google Sheet status for order=%s: %s", clean_id, exc)
+        return False, str(exc)
 
 
 def append_support_request_to_sheet(

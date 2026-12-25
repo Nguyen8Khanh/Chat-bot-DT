@@ -157,7 +157,7 @@ class OrderService:
                         order_id, team_id, user_id, conversation_id, idempotency_key,
                         draft_order_id, customer_name, phone_number, address, product_name, quantity,
                         total_amount, payment_method, status, sync_status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', ?, ?, ?)
                     """,
                     (
                         order_id,
@@ -271,14 +271,26 @@ class OrderService:
             finally:
                 self.db._close_conn(conn)
 
-    def list_orders_with_outbox(self, team_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
+    def list_orders_with_outbox(
+        self,
+        team_id: str,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
         """List recent team orders along with their outbox sync status."""
+        clauses = ["team_id = ?"]
+        params: list[Any] = [team_id]
+        if status is not None and status.strip():
+            clauses.append("status = ?")
+            params.append(status.strip())
+        params.append(limit)
         with self.db._lock:
             conn = self.db._connect()
             try:
                 order_rows = conn.execute(
-                    "SELECT * FROM orders WHERE team_id = ? ORDER BY created_at DESC LIMIT ?",
-                    (team_id, limit),
+                    f"SELECT * FROM orders WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ?",
+                    params,
                 ).fetchall()
                 results: list[dict[str, Any]] = []
                 for row in order_rows:
@@ -291,5 +303,104 @@ class OrderService:
                     item["outbox"] = [dict(r) for r in ob_rows]
                     results.append(item)
                 return results
+            finally:
+                self.db._close_conn(conn)
+
+    def approve_order(
+        self,
+        team_id: str,
+        order_id: str,
+        *,
+        approved_by: str,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Transition a pending_approval order to confirmed atomically.
+
+        Returns ``(order_dict, error_code)`` where error_code is None, 'not_found',
+        'already_confirmed', or 'cancelled'.
+        """
+        _ = approved_by
+        clean_id = (order_id or "").strip()
+        if not clean_id:
+            return None, "not_found"
+        now = utc_now_iso()
+        with self.db._lock:
+            conn = self.db._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT * FROM orders WHERE team_id = ? AND order_id = ?",
+                    (team_id, clean_id),
+                ).fetchone()
+                if row is None:
+                    conn.commit()
+                    return None, "not_found"
+                cur_status = str(row["status"] or "")
+                if cur_status == "confirmed":
+                    conn.commit()
+                    return dict(row), "already_confirmed"
+                if cur_status == "cancelled":
+                    conn.commit()
+                    return dict(row), "cancelled"
+                conn.execute(
+                    "UPDATE orders SET status = 'confirmed', updated_at = ? WHERE team_id = ? AND order_id = ?",
+                    (now, team_id, clean_id),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM orders WHERE team_id = ? AND order_id = ?",
+                    (team_id, clean_id),
+                ).fetchone()
+                conn.commit()
+                return dict(updated), None
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                self.db._close_conn(conn)
+
+    def cancel_order(
+        self,
+        team_id: str,
+        order_id: str,
+        *,
+        cancelled_by: str,
+        reason: str = "",
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Transition an order to cancelled atomically.
+
+        Returns ``(order_dict, error_code)`` where error_code is None, 'not_found',
+        or 'already_cancelled'.
+        """
+        _ = (cancelled_by, reason)
+        clean_id = (order_id or "").strip()
+        if not clean_id:
+            return None, "not_found"
+        now = utc_now_iso()
+        with self.db._lock:
+            conn = self.db._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT * FROM orders WHERE team_id = ? AND order_id = ?",
+                    (team_id, clean_id),
+                ).fetchone()
+                if row is None:
+                    conn.commit()
+                    return None, "not_found"
+                if str(row["status"] or "") == "cancelled":
+                    conn.commit()
+                    return dict(row), "already_cancelled"
+                conn.execute(
+                    "UPDATE orders SET status = 'cancelled', updated_at = ? WHERE team_id = ? AND order_id = ?",
+                    (now, team_id, clean_id),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM orders WHERE team_id = ? AND order_id = ?",
+                    (team_id, clean_id),
+                ).fetchone()
+                conn.commit()
+                return dict(updated), None
+            except Exception:
+                conn.rollback()
+                raise
             finally:
                 self.db._close_conn(conn)

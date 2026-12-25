@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="vi" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>{{APP_TITLE}} — API Studio</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("dt_api_studio_theme");
+        if (saved === "dark" || saved === "light") {
+          document.documentElement.setAttribute("data-theme", saved);
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="{{CSS_URL}}">
+  <script src="{{JS_URL}}" defer></script>
+</head>
+<body>
+  <div
+    id="api-studio-root"
+    class="studio"
+    data-openapi-url="{{OPENAPI_URL}}"
+    data-app-title="{{APP_TITLE}}"
+    data-app-version="{{APP_VERSION}}"
+  >
+    <header class="studio-header">
+      <div class="header-left">
+        <button
+          id="btn-sidebar-toggle"
+          class="icon-btn sidebar-toggle"
+          type="button"
+          aria-label="Mở danh mục API"
+          aria-controls="studio-sidebar"
+          aria-expanded="false"
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <line x1="3" y1="6" x2="21" y2="6"></line>
+            <line x1="3" y1="12" x2="21" y2="12"></line>
+            <line x1="3" y1="18" x2="21" y2="18"></line>
+          </svg>
+        </button>
+
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 17l6-5-6-5"></path>
+              <line x1="12" y1="19" x2="20" y2="19"></line>
+            </svg>
+          </span>
+          <span id="app-title" class="brand-title">{{APP_TITLE}}</span>
+          <span id="app-version" class="brand-version">v{{APP_VERSION}}</span>
+        </div>
+      </div>
+
+      <div id="auth-bar" class="auth-bar" role="region" aria-label="Xác thực API Key">
+        <select id="auth-scheme" class="auth-scheme" aria-label="Loại xác thực">
+          <option value="bearer">Bearer Token</option>
+          <option value="apikey">X-API-Key</option>
+        </select>
+
+        <div class="auth-input-wrap">
+          <input
+            id="auth-key-input"
+            class="auth-key-input"
+            type="password"
+            placeholder="Nhập API Key của team..."
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="API Key"
+          >
+          <button
+            id="btn-auth-toggle-vis"
+            class="auth-vis-btn"
+            type="button"
+            aria-label="Hiện/ẩn API Key"
+            title="Hiện/ẩn key"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"></path>
+              <circle cx="12" cy="12" r="3"></circle>
+            </svg>
+          </button>
+        </div>
+
+        <button id="btn-auth-verify" class="btn btn-secondary btn-sm" type="button">Kiểm tra</button>
+        <button id="btn-auth-clear" class="btn btn-ghost btn-sm" type="button" hidden>Xóa</button>
+        <span id="auth-status-badge" class="auth-badge" data-state="empty">Chưa có key</span>
+      </div>
+
+      <div class="header-right">
+        <button id="btn-open-schemas" class="btn btn-secondary btn-sm" type="button">Models / Schemas</button>
+        <a
+          id="link-openapi-json"
+          class="btn btn-ghost btn-sm"
+          href="{{OPENAPI_URL}}"
+          target="_blank"
+          rel="noopener"
+        >OpenAPI JSON</a>
+        <button
+          id="btn-theme-toggle"
+          class="icon-btn theme-toggle"
+          type="button"
+          aria-label="Đổi giao diện sáng/tối"
+          title="Đổi giao diện sáng/tối"
+        >
+          <svg class="icon-moon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+          <svg class="icon-sun" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="5"></circle>
+            <line x1="12" y1="1" x2="12" y2="3"></line>
+            <line x1="12" y1="21" x2="12" y2="23"></line>
+            <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+            <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+            <line x1="1" y1="12" x2="3" y2="12"></line>
+            <line x1="21" y1="12" x2="23" y2="12"></line>
+            <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+            <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="studio-layout">
+      <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+      <aside id="studio-sidebar" class="sidebar" aria-label="Danh mục API">
+        <div class="sidebar-search">
+          <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <input
+            id="endpoint-search"
+            class="search-input"
+            type="search"
+            placeholder="Lọc nhanh API (tên, đường dẫn...)"
+            autocomplete="off"
+            aria-label="Lọc nhanh API"
+          >
+        </div>
+        <nav id="endpoint-nav" class="endpoint-nav" aria-label="Danh mục API"></nav>
+      </aside>
+
+      <main id="studio-main" class="studio-main">
+        <div id="studio-loading" class="state-box">
+          <span class="loading-spinner" aria-hidden="true"></span>
+          <span>Đang tải đặc tả OpenAPI...</span>
+        </div>
+
+        <div id="studio-error" class="state-box state-error" hidden></div>
+
+        <section id="endpoint-workspace" class="workspace" hidden>
+          <!-- Endpoint Header Card -->
+          <div class="card endpoint-header-card">
+            <div class="endpoint-route-row">
+              <span id="ep-method-badge" class="method-badge">GET</span>
+              <code id="ep-path" class="ep-path">/</code>
+              <button
+                id="btn-copy-path"
+                class="btn btn-ghost btn-sm"
+                type="button"
+                title="Sao chép đường dẫn"
+              >Sao chép</button>
+              <span id="ep-auth-badge" class="ep-auth-badge"></span>
+            </div>
+            <h1 id="ep-summary" class="ep-summary"></h1>
+            <p id="ep-description" class="ep-description"></p>
+          </div>
+
+          <!-- Request Card -->
+          <div class="card request-card">
+            <div class="card-header">
+              <h2 class="card-title">Yêu cầu</h2>
+            </div>
+
+            <div id="params-section" class="request-section" hidden>
+              <div class="section-heading">Tham số</div>
+              <div id="params-container" class="params-container"></div>
+            </div>
+
+            <div id="body-section" class="request-section" hidden>
+              <div class="body-toolbar">
+                <div class="body-toolbar-left">
+                  <span class="section-heading">Dữ liệu gửi lên (Body)</span>
+                  <div class="mode-switch" role="group" aria-label="Chế độ nhập liệu">
+                    <button id="btn-mode-form" class="mode-btn active" type="button" data-mode="form">Form trực quan</button>
+                    <button id="btn-mode-json" class="mode-btn" type="button" data-mode="json">JSON thô</button>
+                  </div>
+                </div>
+                <div class="body-toolbar-right">
+                  <button id="btn-fill-sample" class="btn btn-secondary btn-sm" type="button">Điền dữ liệu mẫu</button>
+                  <button id="btn-format-json" class="btn btn-ghost btn-sm" type="button">Định dạng JSON</button>
+                  <button id="btn-clear-body" class="btn btn-ghost btn-sm" type="button">Xóa body</button>
+                </div>
+              </div>
+
+              <div id="body-form-container" class="body-form-container"></div>
+
+              <div id="body-json-container" class="body-json-container" hidden>
+                <textarea
+                  id="body-json-input"
+                  class="code-textarea"
+                  spellcheck="false"
+                  aria-label="Nội dung JSON gửi lên"
+                  placeholder="{}"
+                ></textarea>
+                <div id="body-json-error" class="inline-error" hidden></div>
+              </div>
+            </div>
+
+            <div class="action-bar">
+              <button id="btn-execute" class="btn btn-primary" type="button">Gửi yêu cầu</button>
+              <button id="btn-abort" class="btn btn-danger" type="button" hidden>Hủy</button>
+              <button id="btn-reset-request" class="btn btn-ghost" type="button">Đặt lại</button>
+              <span id="request-shortcut-hint" class="shortcut-hint">Ctrl + Enter</span>
+            </div>
+          </div>
+
+          <!-- Response & Reference Card -->
+          <div class="card response-card">
+            <div class="tab-bar" role="tablist" aria-label="Kết quả và tham chiếu">
+              <button
+                id="tab-btn-response"
+                class="tab-btn active"
+                type="button"
+                role="tab"
+                data-tab="response"
+                aria-selected="true"
+                aria-controls="tab-panel-response"
+              >Phản hồi</button>
+              <button
+                id="tab-btn-curl"
+                class="tab-btn"
+                type="button"
+                role="tab"
+                data-tab="curl"
+                aria-selected="false"
+                aria-controls="tab-panel-curl"
+              >cURL</button>
+              <button
+                id="tab-btn-schema"
+                class="tab-btn"
+                type="button"
+                role="tab"
+                data-tab="schema"
+                aria-selected="false"
+                aria-controls="tab-panel-schema"
+              >Schema</button>
+            </div>
+
+            <div id="tab-panel-response" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-response">
+              <div id="response-empty" class="response-empty">
+                <p>Nhấn <strong>Gửi yêu cầu</strong> hoặc tổ hợp phím <kbd>Ctrl + Enter</kbd> để kiểm thử API này.</p>
+              </div>
+
+              <div id="response-result" class="response-result" hidden>
+                <div class="response-meta-bar">
+                  <div class="response-meta-left">
+                    <span id="resp-status-badge" class="status-badge">200 OK</span>
+                    <span id="resp-time" class="meta-pill"></span>
+                    <span id="resp-size" class="meta-pill"></span>
+                  </div>
+                  <div class="response-meta-right">
+                    <button id="btn-copy-response" class="btn btn-ghost btn-sm" type="button">Sao chép</button>
+                    <button id="btn-download-response" class="btn btn-ghost btn-sm" type="button">Tải xuống</button>
+                  </div>
+                </div>
+
+                <div id="resp-helper-banner" class="helper-banner" hidden></div>
+
+                <div class="subtab-bar" role="tablist" aria-label="Định dạng phản hồi">
+                  <button id="subtab-pretty" class="subtab-btn active" type="button" role="tab" aria-selected="true">Đẹp (Pretty)</button>
+                  <button id="subtab-raw" class="subtab-btn" type="button" role="tab" aria-selected="false">Thô (Raw)</button>
+                  <button id="subtab-headers" class="subtab-btn" type="button" role="tab" aria-selected="false">Headers</button>
+                </div>
+
+                <div class="response-body-wrap">
+                  <pre id="resp-body-pretty" class="code-block"><code></code></pre>
+                  <pre id="resp-body-raw" class="code-block" hidden></pre>
+                  <div class="table-wrap">
+                    <table id="resp-headers-table" class="headers-table" hidden>
+                      <thead>
+                        <tr>
+                          <th>Header</th>
+                          <th>Giá trị</th>
+                        </tr>
+                      </thead>
+                      <tbody></tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div id="tab-panel-curl" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-curl" hidden>
+              <div class="curl-toolbar">
+                <label class="curl-mask-label">
+                  <input id="curl-mask-toggle" type="checkbox" checked>
+                  <span>Ẩn API Key (mask)</span>
+                </label>
+                <button id="btn-copy-curl" class="btn btn-secondary btn-sm" type="button">Sao chép cURL</button>
+              </div>
+              <pre id="curl-code" class="code-block curl-code"></pre>
+            </div>
+
+            <div id="tab-panel-schema" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-schema" hidden>
+              <div id="endpoint-schema-container" class="schema-container"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Schemas / Models Modal -->
+    <div
+      id="schemas-modal"
+      class="modal"
+      hidden
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="schemas-modal-title"
+    >
+      <div class="modal-backdrop"></div>
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <h2 id="schemas-modal-title" class="modal-title">Models / Schemas</h2>
+          <button
+            id="btn-close-schemas"
+            class="icon-btn"
+            type="button"
+            aria-label="Đóng cửa sổ Schemas"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <div class="schemas-sidebar">
+            <div class="schemas-search-wrap">
+              <input
+                id="schemas-search"
+                class="search-input"
+                type="search"
+                placeholder="Tìm schema..."
+                autocomplete="off"
+                aria-label="Tìm schema"
+              >
+            </div>
+            <div id="schemas-list" class="schemas-list"></div>
+          </div>
+          <div id="schemas-detail" class="schemas-detail"></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  </div>
+</body>
+</html>

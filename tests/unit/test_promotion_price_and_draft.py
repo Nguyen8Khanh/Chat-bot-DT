@@ -15,6 +15,7 @@ from app.services.consultation.promotion_engine import (
     PriceCalculator,
     PromotionCalculator,
     PromotionRule,
+    is_target_total_quantity_query,
 )
 from app.services.orders.order_draft import OrderDraftService
 from app.services.tool_registry import ToolRegistry
@@ -317,3 +318,34 @@ def test_rural_address_validation_cases() -> None:
     r_e = validate_address("Thôn Tân Sơn, xã Tân Định, Khánh Hòa, gần trường tiểu học, cách chợ 200 mét")
     assert r_e.is_valid is True
     assert "gan truong tieu hoc" in r_e.delivery_note
+
+
+def test_reverse_promotion_query_detection_and_target_total_math() -> None:
+    assert is_target_total_quantity_query("tôi chỉ cần 12 thố thố thôi thì cần mua bao nhiêu thố") is True
+    assert is_target_total_quantity_query("muốn nhận đủ 10 thố thì phải mua mấy thố?") is True
+    assert is_target_total_quantity_query("12 thố bao nhiêu") is False
+    assert is_target_total_quantity_query("mua 7 thố thì tổng nhận được mấy thố?") is False
+
+    rule = _buy3_get1_rule()
+    expected = {
+        4: (3, 1, 4, 3_600_000),
+        5: (4, 1, 5, 4_800_000),
+        7: (6, 2, 8, 7_200_000),
+        8: (6, 2, 8, 7_200_000),
+        10: (8, 2, 10, 9_600_000),
+        12: (9, 3, 12, 10_800_000),
+    }
+    for target, (exp_paid, exp_gift, exp_deliv, exp_total) in expected.items():
+        bd = PriceCalculator.calculate_for_target_total(
+            product_id="DT-YT800",
+            product_name="DTNest - Yến tươi thố 800g",
+            unit_price_vnd=1_200_000,
+            target_total_quantity=target,
+            promotions=[rule],
+            as_of_date="2026-06-01",
+        )
+        assert bd.purchased_quantity == exp_paid
+        assert bd.gift_quantity == exp_gift
+        assert bd.total_delivered_quantity == exp_deliv
+        assert bd.total_payable_vnd == exp_total
+

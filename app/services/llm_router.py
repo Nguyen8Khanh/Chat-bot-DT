@@ -275,6 +275,7 @@ class LLMRouter:
         require_json: bool = False,
         estimated_tokens: int = 0,
         side_effect_committed: Callable[[], bool] | None = None,
+        max_total_seconds: float | None = None,
     ) -> LLMRouteResult:
         """Execute ``fn(candidate, reduce_context)`` with capability routing, retries, and fallback."""
         candidates = self.select_candidates(
@@ -285,6 +286,11 @@ class LLMRouter:
         if not candidates:
             raise RuntimeError("No eligible LLM provider/model candidates available.")
 
+        deadline = (
+            self._now() + float(max_total_seconds)
+            if (max_total_seconds is not None and max_total_seconds > 0)
+            else None
+        )
         total_attempts = 0
         last_exc: BaseException | None = None
         last_error_type: str | None = None
@@ -292,6 +298,16 @@ class LLMRouter:
         for cand_idx, cand in enumerate(candidates):
             reduce_context = False
             for attempt in range(self._max_retries + 1):
+                if deadline is not None and self._now() >= deadline:
+                    if side_effect_committed and side_effect_committed():
+                        raise SideEffectAmbiguousError(
+                            f"LLM router budget exceeded ({max_total_seconds}s) after side effect committed."
+                        )
+                    if last_exc is not None:
+                        raise last_exc
+                    raise TimeoutError(
+                        f"LLM router wall-clock budget exceeded ({max_total_seconds}s)."
+                    )
                 total_attempts += 1
                 try:
                     value = fn(cand, reduce_context)
@@ -325,12 +341,23 @@ class LLMRouter:
                     if err_info.retryable and attempt < self._max_retries:
                         backoff = self._base_backoff_seconds * (2 ** attempt)
                         jitter = random.uniform(0.0, backoff * 0.25) if backoff > 0 else 0.0
-                        if backoff + jitter > 0:
-                            self._sleep(backoff + jitter)
+                        wait_s = backoff + jitter
+                        if deadline is not None and self._now() + wait_s >= deadline:
+                            self._record_failure(cand, err_info)
+                            raise TimeoutError(
+                                f"LLM router wall-clock budget exceeded ({max_total_seconds}s) before retry."
+                            ) from exc
+                        if wait_s > 0:
+                            self._sleep(wait_s)
                         continue
 
                     self._record_failure(cand, err_info)
-                    if err_info.should_fallback and self._fallback_enabled and cand_idx + 1 < len(candidates):
+                    if (
+                        err_info.should_fallback
+                        and self._fallback_enabled
+                        and cand_idx + 1 < len(candidates)
+                        and (deadline is None or self._now() < deadline)
+                    ):
                         logger.warning(
                             "LLM candidate %s/%s failed (%s); falling back to next candidate",
                             cand.provider_name,

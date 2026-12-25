@@ -620,3 +620,87 @@ def test_non_confirm_agent_exception_falls_back_to_direct_rag(make_settings, fak
         assert "đang bận một chút" not in ans
         assert "0" in ans
 
+
+def test_implicit_context_and_reverse_promo_12_tho_flow(tmp_path: Path):
+    """Reproduces Messenger #355->#357->#359: implicit 'thố' follow-up resolves DT-YT800 and computes 9+3=12."""
+    from app.db import Database
+    from app.services.consultation.decision_engine import ResponseDecisionEngine
+    from app.services.consultation.knowledge_catalog import KnowledgeCatalogService
+    from app.services.consultation.product_understanding import ProductUnderstandingService
+    from app.services.consultation.response_guardrail import ResponseGuardrail
+
+    db = Database(str(tmp_path / "rev_promo.db"))
+    try:
+        cat = KnowledgeCatalogService(db)
+        p_bowl = cat.upsert_product(
+            team_id="dtfood",
+            sku="DT-YT800",
+            name="DTNest - Yến tươi thố 800g",
+            product_line="DTNest",
+            product_kind="finished_product",
+            spec_unit="thố",
+            attributes={"package_form": "thố", "weight_g": "800g"},
+            aliases=["yến tươi thố 800g", "thố yến"],
+        )
+        cat.upsert_price_rule(
+            team_id="dtfood",
+            product_id=p_bowl,
+            price_type="retail_vat",
+            spec_unit="thố",
+            amount_vnd=1_200_000,
+            valid_from="2025-01-01",
+            valid_to="2099-12-31",
+        )
+        cat.upsert_promotion(
+            team_id="dtfood",
+            title="CTKM T12/2026 - DT-YT800",
+            product_id=p_bowl,
+            conditions="Mua 3 tặng 1 cùng mã",
+            valid_from="2025-01-01",
+            valid_to="2099-12-31",
+        )
+        # Distractor product whose description contains "12" and "can" (mirrors KN-YKC70)
+        cat.upsert_product(
+            team_id="dtfood",
+            sku="KN-YKC70",
+            name="KhaNest - Yến chưng trẻ em Canxi 70ml",
+            product_line="KhaNest",
+            product_kind="finished_product",
+            spec_unit="hũ",
+            description="Bổ sung canxi cho bé từ 12 tháng tuổi, cần thiết cho phát triển chiều cao.",
+            attributes={"package_form": "hũ", "volume_ml": "70ml"},
+            aliases=["yến trẻ em canxi"],
+        )
+
+        pu = ProductUnderstandingService(db, cat)
+        de = ResponseDecisionEngine(cat)
+
+        # Prior turn mentioned DT-YT800 without setting selected_product_id (matches live Messenger context)
+        conv_ctx = {"selected_product_id": "", "mentioned_products": [p_bowl]}
+        q = "tôi chỉ cần 12 thố thố thôi thì cần mua bao nhiêu thố"
+
+        pu_res = pu.understand(team_id="dtfood", query=q, conversation_context=conv_ctx)
+        assert pu_res.status == "matched"
+        assert pu_res.matched_product is not None and pu_res.matched_product.sku == "DT-YT800"
+
+        decision = de.decide(team_id="dtfood", query=q, pu_res=pu_res, conv_ctx=conv_ctx, rag_docs=[])
+        assert decision.decision == "ANSWER"
+        bd = decision.computed_breakdown
+        assert bd is not None
+        assert bd.purchased_quantity == 9
+        assert bd.gift_quantity == 3
+        assert bd.total_delivered_quantity == 12
+        assert bd.total_payable_vnd == 10_800_000
+
+        llm_reply = (
+            "Dạ với chương trình Mua 3 tặng 1, để nhận đủ 12 thố DTNest - Yến tươi thố 800g, "
+            "anh/chị chỉ cần mua 9 thố và được tặng 3 thố (tổng thực nhận 12 thố), "
+            "tổng tiền thanh toán là 10.800.000đ ạ."
+        )
+        gr = ResponseGuardrail.validate(llm_reply, decision, query=q)
+        assert gr.is_safe is True, f"Unexpected guardrail block: {gr.violations}"
+    finally:
+        if db._memory_conn is not None:
+            db._memory_conn.close()
+
+

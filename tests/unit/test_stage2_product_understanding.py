@@ -169,8 +169,8 @@ def test_20_product_understanding_scenarios(tmp_path: Path) -> None:
 
         # 18. Product with pending verification / conflict
         r_conf = pu.understand(team_id="dtfood", query="DT-YT800")
-        assert r_conf.verification_status == "verified"
-        assert len(r_conf.pending_conflicts) == 0
+        assert r_conf.verification_status == "pending_verification"
+        assert len(r_conf.pending_conflicts) >= 1
 
         # 19. Two customers with isolated product contexts
         jar_id = pu.understand(team_id="dtfood", query="DT-YDP70").matched_product.product_id

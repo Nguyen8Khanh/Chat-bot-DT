@@ -320,3 +320,167 @@ def test_slow_google_sheet_does_not_delay_production_order_response(tmp_path: Pa
         assert rec["sync_status"] == "pending"
     finally:
         db.close()
+
+
+def test_create_app_wires_google_credentials_json_into_outbox_sink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import base64
+
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    cred_dict = {
+        "type": "service_account",
+        "project_id": "dtfood-render",
+        "client_email": "secret-bot@dtfood-render.iam.gserviceaccount.com",
+        "private_key": "-----BEGIN PRIVATE KEY-----\nSECRET_KEY_BODY\n-----END PRIVATE KEY-----\n",
+    }
+    b64_creds = base64.b64encode(json.dumps(cred_dict).encode("utf-8")).decode("ascii")
+
+    dict_auth_calls: list[dict[str, Any]] = []
+    sheet_rows: list[list[Any]] = [
+        [
+            "Thời gian",
+            "Họ tên",
+            "Số điện thoại",
+            "Địa chỉ",
+            "Sản phẩm",
+            "Số lượng",
+            "Tổng tiền",
+            "Phương thức thanh toán",
+            "Trạng thái",
+        ]
+    ]
+
+    class _FakeWS:
+        def row_values(self, row: int) -> list[Any]:
+            return list(sheet_rows[row - 1])
+
+        def update_cell(self, r: int, c: int, val: Any) -> None:
+            while len(sheet_rows[r - 1]) < c:
+                sheet_rows[r - 1].append("")
+            sheet_rows[r - 1][c - 1] = val
+
+        def col_values(self, col: int) -> list[Any]:
+            return [row[col - 1] if len(row) >= col else "" for row in sheet_rows]
+
+        def append_row(self, row_data: list[Any], value_input_option: str = "USER_ENTERED") -> None:
+            sheet_rows.append(list(row_data))
+
+    def _fail_file_auth(filename: str) -> Any:
+        raise AssertionError(f"Should use service_account_from_dict instead of file {filename}")
+
+    def _dict_auth(info: dict[str, Any]) -> Any:
+        dict_auth_calls.append(dict(info))
+        return SimpleNamespace(open_by_key=lambda key: SimpleNamespace(worksheet=lambda name: _FakeWS()))
+
+    fake_gspread = SimpleNamespace(
+        service_account=_fail_file_auth,
+        service_account_from_dict=_dict_auth,
+        exceptions=SimpleNamespace(WorksheetNotFound=RuntimeError),
+    )
+    monkeypatch.setitem(sys.modules, "gspread", fake_gspread)
+
+    storage_dir = tmp_path / "storage"
+    settings = Settings(
+        _env_file=None,
+        app_env="test",
+        storage_dir=str(storage_dir),
+        db_path=str(storage_dir / "chatbot.db"),
+        faiss_dir=str(storage_dir / "faiss"),
+        embedding_provider="none",
+        seed_on_startup=False,
+        warmup_on_startup=False,
+        enable_google_sheet=True,
+        google_sheet_id="sheet-render-1",
+        google_credentials_path=str(tmp_path / "missing.json"),
+        google_credentials_json=b64_creds,
+    )
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        res = app.state.order_service.create_order_atomic(
+            team_id="dtfood",
+            user_id="u1",
+            conversation_id="c1",
+            customer_name="Lê Hải",
+            phone_number="0399181878",
+            address="Thôn Tân Sơn, xã Tân Định, Khánh Hòa",
+            product_name="Yến tươi thố 800g",
+            quantity=1,
+            total_amount="1.200.000đ",
+            payment_method="COD",
+        )
+        assert res.success is True and res.order_id is not None
+
+        processed = app.state.outbox_worker.process_once(limit=5)
+        assert processed == 1
+        assert dict_auth_calls == [cred_dict]
+        assert len(sheet_rows) == 2
+        assert sheet_rows[0][9] == "MaDonHang"
+        assert sheet_rows[1][9] == res.order_id
+
+        rec = app.state.order_service.get_order_with_outbox("dtfood", res.order_id)
+        assert rec is not None
+        assert rec["sync_status"] == "synced"
+        assert rec["outbox"][0]["status"] == "delivered"
+
+        resp = client.get("/health/providers")
+        assert resp.status_code == 200
+        body = resp.json()["providers"]
+        assert body["llm"]["tool_calling_enabled"] is True
+        assert body["order_sink"]["google_sheet_id_configured"] is True
+        assert body["order_sink"]["google_credentials_configured"] is True
+        assert body["order_sink"]["google_credentials_source"] == "env_json"
+        assert body["order_sink"]["google_credentials_error"] is None
+        assert "SECRET_KEY_BODY" not in resp.text
+        assert "secret-bot@dtfood-render.iam.gserviceaccount.com" not in resp.text
+
+    # Missing file & empty credentials_json -> credentials_not_found
+    missing_storage = tmp_path / "missing_storage"
+    missing_app = create_app(
+        settings=Settings(
+            _env_file=None,
+            app_env="test",
+            storage_dir=str(missing_storage),
+            db_path=str(missing_storage / "chatbot.db"),
+            faiss_dir=str(missing_storage / "faiss"),
+            embedding_provider="none",
+            seed_on_startup=False,
+            warmup_on_startup=False,
+            enable_google_sheet=True,
+            google_sheet_id="sheet-render-1",
+            google_credentials_path=str(tmp_path / "missing.json"),
+            google_credentials_json="",
+        )
+    )
+    with TestClient(missing_app) as client:
+        order_sink = client.get("/health/providers").json()["providers"]["order_sink"]
+        assert order_sink["google_credentials_configured"] is False
+        assert order_sink["google_credentials_source"] == "none"
+        assert order_sink["google_credentials_error"] == "credentials_not_found"
+
+    # Invalid credentials_json -> invalid_credentials_json
+    bad_storage = tmp_path / "bad_storage"
+    bad_app = create_app(
+        settings=Settings(
+            _env_file=None,
+            app_env="test",
+            storage_dir=str(bad_storage),
+            db_path=str(bad_storage / "chatbot.db"),
+            faiss_dir=str(bad_storage / "faiss"),
+            embedding_provider="none",
+            seed_on_startup=False,
+            warmup_on_startup=False,
+            enable_google_sheet=True,
+            google_sheet_id="sheet-render-1",
+            google_credentials_path=str(tmp_path / "missing.json"),
+            google_credentials_json="%%%invalid%%%",
+        )
+    )
+    with TestClient(bad_app) as client:
+        order_sink = client.get("/health/providers").json()["providers"]["order_sink"]
+        assert order_sink["google_credentials_configured"] is False
+        assert order_sink["google_credentials_source"] == "none"
+        assert order_sink["google_credentials_error"] == "invalid_credentials_json"

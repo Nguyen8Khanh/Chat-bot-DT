@@ -13,14 +13,19 @@ from app.schemas import (
 )
 from app.services.knowledge_service import KnowledgeService
 
-router = APIRouter(prefix="/v1/knowledge", tags=["Knowledge"])
+router = APIRouter(prefix="/v1/knowledge", tags=["Kiến thức RAG"])
 
 
 def _get_knowledge_service(request: Request) -> KnowledgeService:
     return request.app.state.knowledge_service
 
 
-@router.get("", response_model=KnowledgeListResponse)
+@router.get(
+    "",
+    response_model=KnowledgeListResponse,
+    summary="Danh sách mục kiến thức",
+    description="Liệt kê các tài liệu, FAQ, chính sách và prompt của team với bộ lọc theo loại, từ khóa, trạng thái hoạt động và phân trang.",
+)
 def list_knowledge_items(
     request: Request,
     item_type: KnowledgeType | None = None,
@@ -41,7 +46,13 @@ def list_knowledge_items(
     )
 
 
-@router.post("", response_model=KnowledgeResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=KnowledgeResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Tạo mục kiến thức mới",
+    description="Thêm một tài liệu, FAQ, chính sách hoặc prompt mới cho team. Mặc định sẽ tự động đồng bộ chỉ mục tìm kiếm RAG.",
+)
 def create_knowledge_item(
     payload: KnowledgeCreate,
     request: Request,
@@ -52,7 +63,11 @@ def create_knowledge_item(
     return service.create_item(team.team_id, payload, sync_index=sync_index)
 
 
-@router.post("/reindex")
+@router.post(
+    "/reindex",
+    summary="Đồng bộ lại chỉ mục RAG",
+    description="Xây dựng lại toàn bộ chỉ mục tìm kiếm vector/BM25 từ các mục kiến thức đang hoạt động của team.",
+)
 def reindex_knowledge(
     request: Request,
     team: TeamContext = Depends(require_team_auth),
@@ -61,7 +76,12 @@ def reindex_knowledge(
     return {"team_id": team.team_id, "chunks": chunks}
 
 
-@router.get("/{knowledge_id}", response_model=KnowledgeResponse)
+@router.get(
+    "/{knowledge_id}",
+    response_model=KnowledgeResponse,
+    summary="Xem chi tiết mục kiến thức",
+    description="Lấy toàn bộ nội dung và metadata của một mục kiến thức theo `knowledge_id`.",
+)
 def get_knowledge_item(
     knowledge_id: str,
     request: Request,
@@ -77,7 +97,12 @@ def get_knowledge_item(
     return item
 
 
-@router.put("/{knowledge_id}", response_model=KnowledgeResponse)
+@router.put(
+    "/{knowledge_id}",
+    response_model=KnowledgeResponse,
+    summary="Cập nhật mục kiến thức",
+    description="Cập nhật một phần hoặc toàn bộ thông tin mục kiến thức. Mặc định đồng bộ lại chỉ mục RAG sau khi lưu.",
+)
 def update_knowledge_item(
     knowledge_id: str,
     payload: KnowledgeUpdate,
@@ -95,7 +120,12 @@ def update_knowledge_item(
     return item
 
 
-@router.delete("/{knowledge_id}", response_model=DeleteResponse)
+@router.delete(
+    "/{knowledge_id}",
+    response_model=DeleteResponse,
+    summary="Xóa mục kiến thức",
+    description="Xóa mục kiến thức theo `knowledge_id` và tùy chọn cập nhật lại chỉ mục tìm kiếm RAG.",
+)
 def delete_knowledge_item(
     knowledge_id: str,
     request: Request,

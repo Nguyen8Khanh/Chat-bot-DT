@@ -125,13 +125,16 @@ def _clean_quick_replies(values: list[str]) -> list[str]:
 class KnowledgeCreate(BaseModel):
     """Payload to create a team knowledge item."""
 
-    title: str
-    content: str
-    item_type: KnowledgeType = "document"
-    category: str = ""
-    tags: list[str] = Field(default_factory=list)
-    source: str = "manual"
-    is_active: bool = True
+    title: str = Field(..., description="Tiêu đề ngắn gọn của mục kiến thức (bắt buộc).")
+    content: str = Field(..., description="Nội dung chi tiết để AI tra cứu và trả lời (bắt buộc).")
+    item_type: KnowledgeType = Field(
+        "document",
+        description="Loại kiến thức: prompt (chỉ dẫn hệ thống), document (tài liệu), faq (hỏi đáp), policy (chính sách).",
+    )
+    category: str = Field("", description="Danh mục phân loại (ví dụ: giao-hang, san-pham, doi-tra).")
+    tags: list[str] = Field(default_factory=list, description="Danh sách thẻ từ khóa hỗ trợ tìm kiếm và lọc.")
+    source: str = Field("manual", description="Nguồn gốc dữ liệu (mặc định: manual).")
+    is_active: bool = Field(True, description="Bật/tắt đưa mục kiến thức này vào chỉ mục RAG.")
 
     @field_validator("title")
     @classmethod
@@ -157,13 +160,16 @@ class KnowledgeCreate(BaseModel):
 class KnowledgeUpdate(BaseModel):
     """Payload to partially or fully update a team knowledge item."""
 
-    title: str | None = None
-    content: str | None = None
-    item_type: KnowledgeType | None = None
-    category: str | None = None
-    tags: list[str] | None = None
-    source: str | None = None
-    is_active: bool | None = None
+    title: str | None = Field(None, description="Tiêu đề mới của mục kiến thức.")
+    content: str | None = Field(None, description="Nội dung chi tiết mới.")
+    item_type: KnowledgeType | None = Field(
+        None,
+        description="Loại kiến thức mới (prompt, document, faq, policy).",
+    )
+    category: str | None = Field(None, description="Danh mục phân loại mới.")
+    tags: list[str] | None = Field(None, description="Danh sách thẻ từ khóa thay thế.")
+    source: str | None = Field(None, description="Nguồn gốc dữ liệu mới.")
+    is_active: bool | None = Field(None, description="Cập nhật trạng thái kích hoạt trong chỉ mục RAG.")
 
     @field_validator("title")
     @classmethod
@@ -228,9 +234,9 @@ class DeleteResponse(BaseModel):
 class ChatRequest(BaseModel):
     """Chat endpoint request body."""
 
-    user_id: str = ""
-    conversation_id: str = ""
-    question: str
+    user_id: str = Field("", description="Mã định danh người dùng (tự sinh nếu để trống).")
+    conversation_id: str = Field("", description="Mã phiên hội thoại (tự sinh nếu để trống).")
+    question: str = Field(..., description="Câu hỏi hoặc tin nhắn khách hàng gửi tới Chatbot AI.")
 
     @field_validator("user_id", "conversation_id")
     @classmethod
@@ -264,6 +270,8 @@ class ChatResponse(BaseModel):
     escalated: bool = False
     escalation_reason: EscalationReason | None = None
     handoff_id: str | None = None
+    handoff_status: str | None = None
+    handoff_taken_over: bool = False
 
 
 class ConversationMessage(BaseModel):
@@ -286,10 +294,10 @@ class ConversationHistoryResponse(BaseModel):
 class SupportContacts(BaseModel):
     """Optional support channels shown in the widget after human escalation."""
 
-    hotline: str = ""
-    zalo_url: str = ""
-    messenger_url: str = ""
-    email: str = ""
+    hotline: str = Field("", description="Số điện thoại hotline hỗ trợ khách hàng.")
+    zalo_url: str = Field("", description="Đường dẫn Zalo OA hoặc liên hệ Zalo (http/https).")
+    messenger_url: str = Field("", description="Đường dẫn Facebook Messenger hỗ trợ (http/https).")
+    email: str = Field("", description="Địa chỉ email hỗ trợ khách hàng.")
 
     @field_validator("hotline", "email")
     @classmethod
@@ -305,20 +313,35 @@ class SupportContacts(BaseModel):
 class WidgetCreate(BaseModel):
     """Payload to create a team-scoped embeddable widget configuration."""
 
-    name: str = "Default Widget"
-    is_active: bool = True
-    allowed_origins: list[str] = Field(default_factory=list)
-    title: str = "Siêu Thị DT"
-    subtitle: str = "Trợ lý AI hỗ trợ 24/7"
-    primary_color: str = "#0F766E"
-    position: WidgetPosition = "bottom-right"
-    avatar_url: str = ""
-    welcome_message: str = ""
-    teaser_text: str = "Cần tư vấn sản phẩm? Nhắn em ngay nhé!"
-    placeholder: str = "Nhập câu hỏi của bạn..."
-    quick_replies: list[str] = Field(default_factory=list)
-    support_contacts: SupportContacts = Field(default_factory=SupportContacts)
-    show_sources: bool = False
+    name: str = Field("Default Widget", description="Tên nội bộ để phân biệt widget trong trang quản trị.")
+    is_active: bool = Field(True, description="Bật hoặc tạm tắt widget trên website.")
+    allowed_origins: list[str] = Field(
+        default_factory=list,
+        description="Danh sách origin/domain được phép nhúng widget (ví dụ: https://shop.example.com hoặc *).",
+    )
+    title: str = Field("Siêu Thị DT", description="Tiêu đề chính hiển thị trên thanh đầu cửa sổ chat.")
+    subtitle: str = Field("Trợ lý AI hỗ trợ 24/7", description="Dòng mô tả phụ dưới tiêu đề widget.")
+    primary_color: str = Field("#0F766E", description="Màu chủ đạo dạng hex 6 ký tự (ví dụ: #0F766E).")
+    position: WidgetPosition = Field(
+        "bottom-right",
+        description="Vị trí nút mở chat trên trang web (bottom-right hoặc bottom-left).",
+    )
+    avatar_url: str = Field("", description="URL ảnh đại diện của trợ lý AI (http/https hoặc để trống).")
+    welcome_message: str = Field("", description="Lời chào đầu tiên khi khách mở khung chat.")
+    teaser_text: str = Field(
+        "Cần tư vấn sản phẩm? Nhắn em ngay nhé!",
+        description="Nội dung bong bóng gợi ý nhỏ cạnh nút mở chat.",
+    )
+    placeholder: str = Field("Nhập câu hỏi của bạn...", description="Chữ gợi ý trong ô nhập tin nhắn.")
+    quick_replies: list[str] = Field(
+        default_factory=list,
+        description="Tối đa 8 câu hỏi gợi ý nhanh (mỗi câu tối đa 120 ký tự).",
+    )
+    support_contacts: SupportContacts = Field(
+        default_factory=SupportContacts,
+        description="Các kênh liên hệ nhân viên hiển thị khi chuyển tiếp hỗ trợ.",
+    )
+    show_sources: bool = Field(False, description="Hiển thị nguồn tài liệu RAG kèm câu trả lời hay không.")
 
     @field_validator("name")
     @classmethod
@@ -359,20 +382,20 @@ class WidgetCreate(BaseModel):
 class WidgetUpdate(BaseModel):
     """Payload to partially or fully update a widget configuration."""
 
-    name: str | None = None
-    is_active: bool | None = None
-    allowed_origins: list[str] | None = None
-    title: str | None = None
-    subtitle: str | None = None
-    primary_color: str | None = None
-    position: WidgetPosition | None = None
-    avatar_url: str | None = None
-    welcome_message: str | None = None
-    teaser_text: str | None = None
-    placeholder: str | None = None
-    quick_replies: list[str] | None = None
-    support_contacts: SupportContacts | None = None
-    show_sources: bool | None = None
+    name: str | None = Field(None, description="Tên nội bộ mới của widget.")
+    is_active: bool | None = Field(None, description="Cập nhật trạng thái bật/tắt widget.")
+    allowed_origins: list[str] | None = Field(None, description="Danh sách origin/domain được phép nhúng mới.")
+    title: str | None = Field(None, description="Tiêu đề chính mới của khung chat.")
+    subtitle: str | None = Field(None, description="Dòng mô tả phụ mới.")
+    primary_color: str | None = Field(None, description="Màu chủ đạo mới dạng hex 6 ký tự.")
+    position: WidgetPosition | None = Field(None, description="Vị trí nút mở chat mới (bottom-right hoặc bottom-left).")
+    avatar_url: str | None = Field(None, description="URL ảnh đại diện mới (http/https).")
+    welcome_message: str | None = Field(None, description="Lời chào mở đầu mới.")
+    teaser_text: str | None = Field(None, description="Nội dung bong bóng gợi ý mới.")
+    placeholder: str | None = Field(None, description="Chữ gợi ý mới trong ô nhập tin nhắn.")
+    quick_replies: list[str] | None = Field(None, description="Danh sách tối đa 8 câu hỏi gợi ý nhanh mới.")
+    support_contacts: SupportContacts | None = Field(None, description="Thông tin kênh liên hệ hỗ trợ mới.")
+    show_sources: bool | None = Field(None, description="Bật/tắt hiển thị nguồn tài liệu RAG.")
 
     @field_validator("name")
     @classmethod

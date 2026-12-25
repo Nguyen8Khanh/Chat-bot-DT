@@ -39,16 +39,26 @@ class SemanticAnswerCache:
     """In-memory LRU+TTL semantic answer cache (OFF by default)."""
 
     _DISALLOWED_KEYWORDS = (
-        # PII / phone / address
-        "so dien thoai", "sdt", "dia chi", "phuong ", "xa ", "quan ", "huyen ",
-        "tinh ", "thanh pho", "thon ", "so nha",
+        # PII / phone / address (multi-word phrases safe for substring matching)
+        "so dien thoai", "sdt", "dia chi", "thanh pho", "so nha",
+        # Sensitive bank / payment account details (defense-in-depth)
+        "so tai khoan", "stk", "tai khoan ngan hang", "ngan hang",
+        "vietcombank", "vietinbank", "vcb",
         # Orders / payment / status
         "don hang", "dat hang", "dat don", "chot don", "ma don", "trang thai don",
         "tong tien", "thanh toan", "cod", "chuyen khoan", "tien mat",
         # Dynamic price / promo / inventory / shipping
-        "gia ", "gia ban", "bao nhieu", "nhieu tien", "khuyen mai", "giam gia",
-        "mua 3 tang", "tang ", "ton kho", "con hang", "het hang",
+        "gia ban", "bao nhieu", "nhieu tien", "khuyen mai", "giam gia",
+        "mua 3 tang", "ton kho", "con hang", "het hang",
         "giao hang", "van chuyen", "ship",
+    )
+    _DISALLOWED_REGEXES = (
+        re.compile(r"\b(?:phuong|huyen|thon)\s+\w+"),
+        re.compile(r"\bxa\s+\w+"),
+        re.compile(r"(?<!bao\s)\bquan\s+(?:\d+|[a-z]+)"),
+        re.compile(r"\btinh\s+(?!trang\b|nang\b|chat\b)\w+"),
+        re.compile(r"\bgia\b"),
+        re.compile(r"\btang\b"),
     )
     _DISALLOWED_ANSWER_MARKERS = (
         "loi:", "loi he thong", "ban mot chut", "chua co thong tin",
@@ -94,6 +104,8 @@ class SemanticAnswerCache:
         if re.search(r"\b0\d{8,10}\b", q_ascii):
             return False
         if any(kw in q_ascii for kw in cls._DISALLOWED_KEYWORDS):
+            return False
+        if any(rx.search(q_ascii) for rx in cls._DISALLOWED_REGEXES):
             return False
 
         if answer is not None:

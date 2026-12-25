@@ -247,6 +247,7 @@ class RAGService:
         rag_cache_enabled: bool = True,
         rag_cache_ttl: int = 600,
         rag_cache_maxsize: int = 512,
+        max_chunks_per_doc: int = 2,
     ) -> None:
         self.db = db
         self.faiss_dir = Path(faiss_dir)
@@ -258,6 +259,7 @@ class RAGService:
         self._rag_cache_enabled = rag_cache_enabled
         self._rag_cache_ttl = max(0, int(rag_cache_ttl))
         self._rag_cache_maxsize = max(1, int(rag_cache_maxsize))
+        self._max_chunks_per_doc = max(1, int(max_chunks_per_doc))
         self._embed_lock = threading.Lock()
         self._locks_guard = threading.Lock()
         self._team_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
@@ -541,8 +543,31 @@ class RAGService:
             chunk_text = chunk.page_content.strip()
             if idx > 0 and title and not chunk_text.startswith(f"[{title}]") and not chunk_text.startswith(title):
                 chunk_text = f"[{title}]\n{chunk_text}"
-            result_docs.append(Document(page_content=chunk_text, metadata=dict(metadata)))
+            chunk_meta = dict(metadata)
+            conflict_types = self._detect_chunk_conflicts(chunk_text)
+            if conflict_types:
+                chunk_meta["has_source_conflict"] = True
+                chunk_meta["conflict_types"] = conflict_types
+            result_docs.append(Document(page_content=chunk_text, metadata=chunk_meta))
         return result_docs
+
+    @staticmethod
+    def _detect_chunk_conflicts(text: str) -> list[str]:
+        """Tag chunks carrying known multi-source conflicts for non-destructive guardrail repair."""
+        ascii_low = strip_vietnamese_accents(text or "").lower()
+        tags: list[str] = []
+        if (
+            ("56766666678" in ascii_low or "114808088888" in ascii_low)
+            or ("co phan dt food" in ascii_low and "tnhh dt food" in ascii_low)
+        ):
+            tags.append("legal_entity_bank")
+        has_3_5 = bool(re.search(r"\b3\s*[\-–—]\s*5\s*ngay\b", ascii_low))
+        has_7 = bool(re.search(r"\b0?7\s*ngay\b", ascii_low))
+        if has_3_5 and has_7 and ("hoan tien" in ascii_low or "hoan tra" in ascii_low or "doi tra" in ascii_low):
+            tags.append("refund_timeline")
+        if "dt-ys70" in ascii_low or "dt-yt800" in ascii_low:
+            tags.append("pending_sku")
+        return tags
 
     def _build_chunks_for_items(
         self,
@@ -988,6 +1013,7 @@ class RAGService:
         k: int = 8,
         *,
         typo_query: str | None = None,
+        max_chunks_per_doc: int | None = None,
     ) -> list[Document]:
         """Search a team's BM25 + vector indexes via Reciprocal Rank Fusion (RRF)."""
         if not query or not query.strip() or k <= 0:
@@ -1042,6 +1068,11 @@ class RAGService:
                     )
 
             index_version = int(loaded_meta.get("index_version", 0))
+            effective_cap = (
+                self._max_chunks_per_doc
+                if max_chunks_per_doc is None
+                else max(1, int(max_chunks_per_doc))
+            )
             cache_key = (
                 team_id,
                 knowledge_version,
@@ -1049,6 +1080,7 @@ class RAGService:
                 query.strip().lower(),
                 (typo_query or "").strip().lower(),
                 k,
+                effective_cap,
             )
             if self._rag_cache_enabled and self._rag_cache_ttl > 0:
                 now_mono = time.monotonic()
@@ -1161,11 +1193,25 @@ class RAGService:
                         from_corrected=False,
                     )
 
-            ranked_keys = sorted(
+            sorted_keys = sorted(
                 fused_scores.keys(),
                 key=lambda key: fused_scores[key],
                 reverse=True,
-            )[:k]
+            )
+            ranked_keys: list[tuple[str, str]] = []
+            overflow_keys: list[tuple[str, str]] = []
+            doc_counts: dict[str, int] = defaultdict(int)
+            for key in sorted_keys:
+                if len(ranked_keys) >= k:
+                    break
+                doc_id = key[0] or f"__chunk__:{key[1]}"
+                if doc_counts[doc_id] < effective_cap:
+                    ranked_keys.append(key)
+                    doc_counts[doc_id] += 1
+                else:
+                    overflow_keys.append(key)
+            if len(ranked_keys) < k and overflow_keys:
+                ranked_keys.extend(overflow_keys[: k - len(ranked_keys)])
 
             results: list[Document] = []
             for key in ranked_keys:

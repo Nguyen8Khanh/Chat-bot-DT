@@ -127,7 +127,11 @@ def test_validate_order_info_tool_and_chat_service_binding(
 
     # ChatService binds validate_order_info even when Google Sheet integration is disabled
     app = create_app(
-        settings=make_settings(enable_google_sheet=False, llm_use_tool_calling=True),
+        settings=make_settings(
+            enable_google_sheet=False,
+            llm_use_tool_calling=True,
+            llm_single_pass_info_rag=False,
+        ),
         embeddings=fake_embeddings,
         llm=fake_llm,
     )

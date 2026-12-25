@@ -7,6 +7,9 @@ services:
     env_file:
       - ".env"
     volumes:
+      # Persists SQLite safely when Litestream env vars are unset (LITESTREAM_ENABLED=auto).
+      # Optional Litestream + R2 replication enables automatically if those env vars are set in .env
+      # (existing volume DBs are never overwritten thanks to -if-db-not-exists).
       - "chatbot_storage:/app/storage"
       # Uncomment when ENABLE_GOOGLE_SHEET=true and credentials.json exists:
       # - "./credentials.json:/app/credentials.json:ro"

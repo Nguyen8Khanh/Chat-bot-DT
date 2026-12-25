@@ -13,15 +13,337 @@ import requests  # noqa: F401  # Preserved for test monkeypatching & per-thread 
 from fastapi import APIRouter, HTTPException, Request, Response
 
 from app.config import Settings
+from app.services.integrations.google_sheet import update_order_status_in_sheet
 
 if TYPE_CHECKING:
     from app.services.chat_service import ChatService
+    from app.services.queue.dispatcher import MessengerDispatcher
     from app.services.queue.message_queue import MessengerQueueStore
     from app.services.queue.worker import MessengerQueueWorker
 
 logger = logging.getLogger(__name__)
 
 GRAPH_MESSAGES_URL = "https://graph.facebook.com/v21.0/me/messages"
+
+
+def _parse_staff_psids(raw_psids: str) -> set[str]:
+    if not raw_psids:
+        return set()
+    return {p.strip() for p in raw_psids.replace(";", ",").split(",") if p.strip()}
+
+
+def _send_direct_messenger_reply(
+    settings: Settings,
+    dispatcher: MessengerDispatcher | None,
+    recipient_id: str,
+    text: str,
+) -> None:
+    """Send a direct Messenger text (uses dispatcher to record bot mid when available)."""
+    if dispatcher is not None:
+        dispatcher.send_text(recipient_id, text)
+        return
+    token = (settings.page_access_token or "").strip()
+    if not token:
+        return
+    try:
+        requests.post(
+            GRAPH_MESSAGES_URL,
+            params={"access_token": token},
+            json={
+                "messaging_type": "RESPONSE",
+                "recipient": {"id": recipient_id},
+                "message": {"text": text},
+            },
+            headers={"Content-Type": "application/json"},
+            timeout=10,
+        )
+    except Exception:
+        logger.warning("Failed sending direct Messenger reply to %s", recipient_id, exc_info=True)
+
+
+def _handle_page_inbox_echo(
+    *,
+    settings: Settings,
+    handoff_service: Any,
+    dispatcher: MessengerDispatcher | None,
+    staff_psids: set[str],
+    team_id: str,
+    messaging_event: dict[str, Any],
+    message: dict[str, Any],
+) -> None:
+    """Auto-takeover when human staff replies from Facebook Page Inbox (is_echo=True)."""
+    if handoff_service is None:
+        return
+    recipient_id = str(messaging_event.get("recipient", {}).get("id") or "").strip()
+    if not recipient_id or recipient_id in staff_psids:
+        return
+
+    echo_mid = str(message.get("mid") or "").strip()
+    echo_app_id = str(message.get("app_id") or "").strip()
+    if dispatcher is not None and dispatcher.was_sent_by_bot(echo_mid):
+        return
+    configured_app_id = (settings.messenger_app_id or "").strip()
+    if configured_app_id and echo_app_id == configured_app_id:
+        return
+
+    conv_id = f"fb:{recipient_id}"
+    echo_text = str(message.get("text") or "").strip()
+
+    try:
+        active_ho = handoff_service.get_active_handoff(team_id, recipient_id, conv_id)
+        if echo_text.lower() in {"/bot", "/dong", "/close"}:
+            if active_ho is not None:
+                handoff_service.close_handoff(
+                    team_id,
+                    str(active_ho["id"]),
+                    closed_by="page_inbox_staff",
+                    reason="Nhân viên bật lại chatbot từ Page Inbox",
+                    actor_role="staff",
+                )
+            return
+
+        if active_ho is None:
+            ho = handoff_service.create_handoff(
+                team_id=team_id,
+                user_id=recipient_id,
+                conversation_id=conv_id,
+                customer_need="(Nhân viên chủ động tiếp nhận từ Facebook Page Inbox)",
+                reason="Nhân viên chủ động tiếp nhận trên Page Inbox",
+                reuse_open_pending=True,
+            )
+            ho_id = str(ho["id"])
+            handoff_service.accept_handoff(team_id, ho_id, staff_id="page_inbox_staff")
+        else:
+            ho_id = str(active_ho["id"])
+            if active_ho.get("status") == "pending_agent":
+                handoff_service.accept_handoff(team_id, ho_id, staff_id="page_inbox_staff")
+
+        if echo_text:
+            handoff_service.record_staff_message(
+                team_id,
+                ho_id,
+                staff_id="page_inbox_staff",
+                content=echo_text,
+            )
+    except Exception:
+        logger.exception("Failed handling Page Inbox human echo for recipient=%s", recipient_id)
+
+
+def _handle_staff_messenger_command(
+    *,
+    settings: Settings,
+    handoff_service: Any,
+    order_service: Any = None,
+    dispatcher: MessengerDispatcher | None,
+    team_id: str,
+    staff_psid: str,
+    text: str,
+) -> bool:
+    """Handle slash commands (/ds, /nhan, /tl, /dong, /don, /duyet, /huy_don) from a configured STAFF_MESSENGER_PSIDS account."""
+    stripped = text.strip()
+    if not stripped.startswith("/"):
+        return False
+
+    parts = stripped.split(maxsplit=2)
+    cmd = parts[0].lower()
+    if cmd not in {"/ds", "/nhan", "/tl", "/dong", "/don", "/duyet", "/huy_don"}:
+        return False
+
+    staff_tag = f"fb_staff:{staff_psid}"
+
+    if cmd == "/don":
+        if order_service is None:
+            _send_direct_messenger_reply(settings, dispatcher, staff_psid, "Dịch vụ đơn hàng chưa sẵn sàng.")
+            return True
+        pending_orders = order_service.list_orders_with_outbox(team_id, status="pending_approval", limit=10)
+        if not pending_orders:
+            _send_direct_messenger_reply(settings, dispatcher, staff_psid, "Hiện không có đơn hàng nào đang chờ duyệt.")
+            return True
+        lines = ["Danh sách đơn hàng chờ duyệt:"]
+        for o in pending_orders:
+            lines.append(
+                f"• {o['order_id']} | {o['customer_name']} ({o['phone_number']}) | "
+                f"{o['product_name']} x {o['quantity']} | {o['total_amount']}"
+            )
+        lines.append("\nNhắn `/duyet <MãĐơn>` để duyệt hoặc `/huy_don <MãĐơn> [lý do]` để hủy.")
+        _send_direct_messenger_reply(settings, dispatcher, staff_psid, "\n".join(lines))
+        return True
+
+    if cmd in {"/duyet", "/huy_don"}:
+        if order_service is None:
+            _send_direct_messenger_reply(settings, dispatcher, staff_psid, "Dịch vụ đơn hàng chưa sẵn sàng.")
+            return True
+        if len(parts) < 2:
+            _send_direct_messenger_reply(
+                settings,
+                dispatcher,
+                staff_psid,
+                "Cú pháp: /don | /duyet <MãĐơn> | /huy_don <MãĐơn> [lý do]",
+            )
+            return True
+        order_id = parts[1].strip()
+        if cmd == "/duyet":
+            order, err = order_service.approve_order(team_id, order_id, approved_by=staff_tag)
+            if err == "not_found":
+                _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Không tìm thấy đơn hàng {order_id}.")
+            elif err == "already_confirmed":
+                _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Đơn hàng {order_id} đã được duyệt trước đó.")
+            elif err == "cancelled":
+                _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Đơn hàng {order_id} đã bị hủy trước đó, không thể duyệt.")
+            else:
+                update_order_status_in_sheet(settings, order_id=order_id, new_status="Đã duyệt")
+                conv_id = str(order.get("conversation_id") or "")
+                customer_msg_note = ""
+                if conv_id.startswith("fb:"):
+                    customer_psid = conv_id[3:]
+                    if customer_psid:
+                        _send_direct_messenger_reply(
+                            settings,
+                            dispatcher,
+                            customer_psid,
+                            (
+                                f"Dạ đơn hàng {order_id} ({order['product_name']} x {order['quantity']}, "
+                                f"tổng {order['total_amount']}) của anh/chị đã được nhân viên DT Food xác nhận duyệt "
+                                "và sẽ sớm tiến hành giao hàng ạ. Cảm ơn anh/chị!"
+                            ),
+                        )
+                        customer_msg_note = " Đã gửi thông báo xác nhận tới khách hàng."
+                _send_direct_messenger_reply(
+                    settings,
+                    dispatcher,
+                    staff_psid,
+                    f"Đã duyệt đơn hàng {order_id} ({order['customer_name']} - {order['phone_number']}).{customer_msg_note}",
+                )
+            return True
+
+        reason = parts[2].strip() if len(parts) >= 3 else ""
+        order, err = order_service.cancel_order(team_id, order_id, cancelled_by=staff_tag, reason=reason)
+        if err == "not_found":
+            _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Không tìm thấy đơn hàng {order_id}.")
+        elif err == "already_cancelled":
+            _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Đơn hàng {order_id} đã được hủy trước đó.")
+        else:
+            update_order_status_in_sheet(settings, order_id=order_id, new_status="Đã hủy")
+            conv_id = str(order.get("conversation_id") or "")
+            customer_msg_note = ""
+            if conv_id.startswith("fb:"):
+                customer_psid = conv_id[3:]
+                if customer_psid:
+                    reason_clause = f" Lý do: {reason}." if reason else ""
+                    _send_direct_messenger_reply(
+                        settings,
+                        dispatcher,
+                        customer_psid,
+                        (
+                            f"Dạ đơn hàng {order_id} ({order['product_name']} x {order['quantity']}) của anh/chị "
+                            f"đã được nhân viên DT Food cập nhật hủy.{reason_clause} "
+                            "Nếu cần hỗ trợ đặt lại hoặc tư vấn thêm, anh/chị nhắn em nhé ạ!"
+                        ),
+                    )
+                    customer_msg_note = " Đã gửi thông báo hủy tới khách hàng."
+            _send_direct_messenger_reply(
+                settings,
+                dispatcher,
+                staff_psid,
+                f"Đã hủy đơn hàng {order_id}.{customer_msg_note}",
+            )
+        return True
+
+    if handoff_service is None:
+        return False
+
+    if cmd == "/ds":
+        pending = handoff_service.list_handoffs(team_id, status="pending_agent", limit=10)
+        accepted = handoff_service.list_handoffs(team_id, status="accepted", limit=10)
+        lines: list[str] = ["Danh sách phiếu hỗ trợ hiện tại:"]
+        if pending:
+            lines.append("— Đang chờ tiếp nhận:")
+            for h in pending:
+                need = str(h.get("customer_need") or "")[:60]
+                lines.append(f"• {h['id']} | Khách {h['user_id']}: {need}")
+        if accepted:
+            lines.append("— Đang được nhân viên xử lý:")
+            for h in accepted:
+                lines.append(f"• {h['id']} | Khách {h['user_id']} (NV: {h.get('accepted_by')})")
+        if not pending and not accepted:
+            lines.append("Hiện không có phiếu hỗ trợ nào đang mở.")
+        _send_direct_messenger_reply(settings, dispatcher, staff_psid, "\n".join(lines))
+        return True
+
+    if len(parts) < 2:
+        _send_direct_messenger_reply(
+            settings,
+            dispatcher,
+            staff_psid,
+            "Cú pháp: /ds | /nhan <HO-...> | /tl <HO-...> <nội dung> | /dong <HO-...> | /don | /duyet <MãĐơn> | /huy_don <MãĐơn> [lý do]",
+        )
+        return True
+
+    ho_id = parts[1].strip()
+
+    if cmd == "/nhan":
+        ho, err = handoff_service.accept_handoff(team_id, ho_id, staff_id=staff_tag)
+        if err == "not_found":
+            reply_msg = f"Không tìm thấy phiếu {ho_id}."
+        elif err == "conflict":
+            reply_msg = f"Phiếu {ho_id} đã được tiếp nhận hoặc đã đóng trước đó."
+        else:
+            reply_msg = (
+                f"Đã tiếp nhận phiếu {ho_id} (Khách {ho['user_id']}). AI đã tạm dừng cho hội thoại này.\n"
+                f"Dùng `/tl {ho_id} <nội dung>` để trả lời khách, hoặc `/dong {ho_id}` để bật lại AI."
+            )
+        _send_direct_messenger_reply(settings, dispatcher, staff_psid, reply_msg)
+        return True
+
+    if cmd == "/dong":
+        _, err = handoff_service.close_handoff(
+            team_id,
+            ho_id,
+            closed_by=staff_tag,
+            reason="Nhân viên đóng phiếu qua Messenger",
+            actor_role="staff",
+        )
+        if err == "not_found":
+            reply_msg = f"Không tìm thấy phiếu {ho_id}."
+        elif err == "already_closed":
+            reply_msg = f"Phiếu {ho_id} đã được đóng trước đó."
+        else:
+            reply_msg = f"Đã đóng phiếu {ho_id}. Chatbot AI đã được bật lại cho khách hàng."
+        _send_direct_messenger_reply(settings, dispatcher, staff_psid, reply_msg)
+        return True
+
+    if cmd == "/tl":
+        if len(parts) < 3 or not parts[2].strip():
+            _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Vui lòng nhập nội dung: /tl {ho_id} <nội dung>")
+            return True
+        reply_content = parts[2].strip()
+        ho = handoff_service.get_handoff(team_id, ho_id)
+        if ho is None:
+            _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Không tìm thấy phiếu {ho_id}.")
+            return True
+        if ho.get("status") == "pending_agent":
+            handoff_service.accept_handoff(team_id, ho_id, staff_id=staff_tag)
+        try:
+            handoff_service.record_staff_message(team_id, ho_id, staff_id=staff_tag, content=reply_content)
+        except RuntimeError:
+            _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Phiếu {ho_id} đã đóng, không thể gửi tin.")
+            return True
+
+        conv_id = str(ho.get("conversation_id") or "")
+        customer_psid = conv_id[3:] if conv_id.startswith("fb:") else str(ho.get("user_id") or "")
+        if conv_id.startswith("fb:") and customer_psid:
+            _send_direct_messenger_reply(settings, dispatcher, customer_psid, reply_content)
+            _send_direct_messenger_reply(settings, dispatcher, staff_psid, f"Đã gửi tin nhắn tới khách ({ho_id}).")
+        else:
+            _send_direct_messenger_reply(
+                settings,
+                dispatcher,
+                staff_psid,
+                f"Đã lưu tin nhắn nhân viên cho phiếu {ho_id} (kênh API, không phải Messenger).",
+            )
+        return True
+
+    return False
 
 
 def create_messenger_router(
@@ -31,16 +353,24 @@ def create_messenger_router(
     queue_store_getter: Any = None,
     queue_worker_getter: Any = None,
 ) -> APIRouter:
-    """Create Facebook Messenger webhook router with HMAC verification and persistent SQLite queue."""
-    router = APIRouter(tags=["Messenger"])
+    """Create Facebook Messenger webhook router with HMAC verification, persistent queue, and staff handoff controls."""
+    router = APIRouter(tags=["Messenger Webhook"])
     app_secret = settings.messenger_app_secret.strip()
     if not app_secret:
         logger.warning(
             "MESSENGER_APP_SECRET is not set; Messenger webhook POST signatures will not be verified"
         )
 
-    @router.get("/webhook")
-    @router.get("/webhook/messenger")
+    @router.get(
+        "/webhook",
+        summary="Xác minh webhook Messenger",
+        description="Endpoint xác thực token (`hub.verify_token`) với Meta khi đăng ký webhook cho Facebook Page.",
+    )
+    @router.get(
+        "/webhook/messenger",
+        summary="Xác minh webhook Messenger (đường dẫn phụ)",
+        description="Bí danh của `GET /webhook` dùng để xác thực token với Meta khi cấu hình webhook Facebook Messenger.",
+    )
     async def verify_webhook(request: Request) -> Response:
         params = request.query_params
         if (
@@ -51,8 +381,16 @@ def create_messenger_router(
             return Response(content=params.get("hub.challenge", ""), media_type="text/plain")
         raise HTTPException(status_code=403, detail="Verification token mismatch")
 
-    @router.post("/webhook")
-    @router.post("/webhook/messenger")
+    @router.post(
+        "/webhook",
+        summary="Nhận sự kiện tin nhắn Messenger",
+        description="Tiếp nhận webhook POST từ Facebook Messenger, kiểm tra chữ ký `X-Hub-Signature-256`, xử lý lệnh nhân viên và đưa tin nhắn vào hàng đợi SQLite.",
+    )
+    @router.post(
+        "/webhook/messenger",
+        summary="Nhận sự kiện tin nhắn Messenger (đường dẫn phụ)",
+        description="Bí danh của `POST /webhook` để tiếp nhận tin nhắn và sự kiện echo từ Facebook Messenger.",
+    )
     async def handle_messages(request: Request) -> Response:
         raw_body = await request.body()
         if app_secret:
@@ -79,17 +417,37 @@ def create_messenger_router(
         queue_worker: MessengerQueueWorker | None = (
             queue_worker_getter() if callable(queue_worker_getter) else getattr(request.app.state, "messenger_queue_worker", None)
         )
+        dispatcher: MessengerDispatcher | None = getattr(queue_worker, "dispatcher", None)
+        handoff_service = getattr(request.app.state, "handoff_service", None) or getattr(
+            chat_service, "handoff_service", None
+        )
+        order_service = getattr(request.app.state, "order_service", None) or getattr(
+            chat_service, "order_service", None
+        )
         if queue_store is None:
             raise HTTPException(status_code=503, detail="Messenger queue not initialized")
 
         team_id = settings.default_team_id
+        staff_psids = _parse_staff_psids(settings.staff_messenger_psids)
         enqueued_any = False
 
         for entry in body.get("entry", []):
             page_id = entry.get("id")
             for messaging_event in entry.get("messaging", []):
                 message = messaging_event.get("message")
-                if not message or message.get("is_echo"):
+                if not message:
+                    continue
+
+                if message.get("is_echo"):
+                    _handle_page_inbox_echo(
+                        settings=settings,
+                        handoff_service=handoff_service,
+                        dispatcher=dispatcher,
+                        staff_psids=staff_psids,
+                        team_id=team_id,
+                        messaging_event=messaging_event,
+                        message=message,
+                    )
                     continue
 
                 sender_id = messaging_event.get("sender", {}).get("id")
@@ -100,6 +458,28 @@ def create_messenger_router(
                 attachments = message.get("attachments") or []
                 has_attachment = bool(attachments)
                 if not message_text and not has_attachment:
+                    continue
+
+                # Utility command '/id' to help owner/staff easily get their Messenger PSID
+                if message_text.lower() == "/id":
+                    _send_direct_messenger_reply(
+                        settings,
+                        dispatcher,
+                        str(sender_id),
+                        f"PSID Messenger của bạn trên Fanpage này là: {sender_id}",
+                    )
+                    continue
+
+                # Staff slash commands (/ds, /nhan, /tl, /dong, /don, /duyet, /huy_don) from configured STAFF_MESSENGER_PSIDS
+                if str(sender_id) in staff_psids and _handle_staff_messenger_command(
+                    settings=settings,
+                    handoff_service=handoff_service,
+                    order_service=order_service,
+                    dispatcher=dispatcher,
+                    team_id=team_id,
+                    staff_psid=str(sender_id),
+                    text=message_text,
+                ):
                     continue
 
                 raw_ts = messaging_event.get("timestamp")

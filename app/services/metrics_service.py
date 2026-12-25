@@ -83,6 +83,10 @@ class MetricsService:
         total_tokens: int | None = None,
         cache_hit: str = "none",
         order_status: str | None = None,
+        calls_per_turn: int = 1,
+        system_prompt_tokens: int | None = None,
+        reasoning_tokens: int | None = None,
+        finish_reason: str | None = None,
     ) -> None:
         if not self.enabled:
             return
@@ -96,8 +100,10 @@ class MetricsService:
                     INSERT INTO chat_metrics (
                         request_id, team_id, conversation_id, provider, model,
                         fallback_used, error_type, prompt_tokens, completion_tokens,
-                        total_tokens, latency_ms, cache_hit, order_status, estimated_cost, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        total_tokens, latency_ms, cache_hit, order_status, estimated_cost,
+                        calls_per_turn, system_prompt_tokens, reasoning_tokens, finish_reason,
+                        created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         request_id,
@@ -114,6 +120,10 @@ class MetricsService:
                         cache_hit,
                         order_status,
                         est_cost,
+                        max(1, int(calls_per_turn)),
+                        system_prompt_tokens,
+                        reasoning_tokens,
+                        finish_reason,
                         now,
                     ),
                 )

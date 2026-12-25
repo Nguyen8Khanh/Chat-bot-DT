@@ -140,8 +140,10 @@ def test_handoff_chat_integration_complaints_db_failure_and_replay(
         ], start=1):
             r = c.post("/v1/chat", json={"user_id": f"u_{idx}", "conversation_id": f"c_{idx}", "question": msg})
             assert r.status_code == 200
-            ans = r.json()["answer"]
-            assert "HO-" in ans
+            body = r.json()
+            ans = body["answer"]
+            assert body["handoff_id"] and body["handoff_id"].startswith("HO-")
+            assert "HO-" not in ans
             assert "đã tiếp nhận" not in ans.lower()
             assert "sẽ gọi ngay" not in ans.lower()
 
@@ -161,7 +163,8 @@ def test_handoff_chat_integration_complaints_db_failure_and_replay(
             )
             conn.commit()
         r_exp = c.post("/v1/chat", json={"user_id": "u_exp", "conversation_id": "c_exp", "question": "Cho tôi gặp nhân viên"})
-        assert r_exp.status_code == 200 and "HO-" in r_exp.json()["answer"]
+        assert r_exp.status_code == 200 and str(r_exp.json().get("handoff_id") or "").startswith("HO-")
+        assert "HO-" not in r_exp.json()["answer"]
 
         # DB failure during create_handoff -> honest error reply, no crash, does NOT claim success
         def _boom(**kwargs: Any):

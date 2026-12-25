@@ -67,6 +67,7 @@ class OrderDraftService:
         patch: dict[str, Any],
         *,
         ttl_hours: float | None = None,
+        clear_fields: set[str] | frozenset[str] | None = None,
     ) -> dict[str, Any]:
         """Merge non-empty fields into an open order draft."""
         now_dt = datetime.now(timezone.utc)
@@ -93,6 +94,10 @@ class OrderDraftService:
                             merged.update(prev)
                     except json.JSONDecodeError:
                         pass
+
+                if clear_fields:
+                    for key in clear_fields:
+                        merged.pop(key, None)
 
                 for k, v in patch.items():
                     if v is not None and str(v).strip() != "":
@@ -218,6 +223,7 @@ class OrderDraftService:
         if "phone_number" in patch and "phone" not in patch:
             safe_patch["phone"] = patch["phone_number"]
 
+        product_field_changed = False
         for key, val in patch.items():
             if val is None:
                 continue
@@ -227,6 +233,8 @@ class OrderDraftService:
                 continue
             if key in _COMPUTED_TOTAL_FIELDS and prev_payload.get(key) is not None and not (explicit_product_change or allow_recalculated_totals):
                 continue
+            if explicit_product_change and key in _PRODUCT_LOCKED_FIELDS and prev_payload.get(key) != val:
+                product_field_changed = True
             safe_patch[key] = val
 
         if "address_components" in patch and isinstance(patch["address_components"], dict):
@@ -247,12 +255,25 @@ class OrderDraftService:
                     if built:
                         safe_patch["address"] = built
 
+        fields_to_clear: set[str] | None = None
+        if product_field_changed:
+            fields_to_clear = {
+                k for k in (_COMPUTED_TOTAL_FIELDS | {"promotion_id"}) if k not in safe_patch
+            }
+            sku_or_name_changed = (
+                ("product_name" in safe_patch and prev_payload.get("product_name") != safe_patch["product_name"])
+                or ("product_id" in safe_patch and prev_payload.get("product_id") != safe_patch["product_id"])
+            )
+            if sku_or_name_changed and "unit_price" not in safe_patch:
+                fields_to_clear.add("unit_price")
+
         return self.upsert_draft(
             team_id,
             user_id,
             conversation_id,
             safe_patch,
             ttl_hours=ttl_hours,
+            clear_fields=fields_to_clear,
         )
 
     def recalculate_totals(

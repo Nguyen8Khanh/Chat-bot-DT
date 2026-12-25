@@ -138,15 +138,17 @@ class ConversationContextManager:
                     prev_summary = ""
                     prev_state = "idle"
 
+                new_selected = selected_product_id if selected_product_id is not None else prev_selected
+
                 merged_mentioned: list[str] = []
-                for pid in [*(mentioned_products or []), *prev_mentioned]:
+                # Pin the active selected product first so subsequent mentions never evict it.
+                for pid in ([new_selected] if new_selected else []) + [*(mentioned_products or []), *prev_mentioned]:
                     if pid and pid not in merged_mentioned:
                         merged_mentioned.append(pid)
-                merged_mentioned = merged_mentioned[:5]
+                merged_mentioned = merged_mentioned[:8]
 
                 new_intent = current_intent if current_intent is not None else prev_intent
                 new_topic = current_topic if current_topic is not None else prev_topic
-                new_selected = selected_product_id if selected_product_id is not None else prev_selected
                 new_pending = pending_questions if pending_questions is not None else prev_pending
                 new_summary = _strip_pii_for_summary(summary) if summary is not None else prev_summary
                 new_state = last_interaction_state if last_interaction_state is not None else prev_state

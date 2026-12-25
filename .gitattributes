@@ -1,0 +1,2 @@
+*.sh text eol=lf
+litestream.yml text eol=lf

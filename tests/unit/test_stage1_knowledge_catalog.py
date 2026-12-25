@@ -194,9 +194,9 @@ def test_import_idempotency_conflict_detection_and_legacy_preservation(tmp_path:
         assert s1["promotions_processed"] > 0
 
         conflicts = cat.list_conflicts("dtfood", status="pending_verification")
-        assert len(conflicts) >= 2
+        assert len(conflicts) >= 3
         reasons = {c["entity_ref"] for c in conflicts}
-        assert {"legal_entity_name", "DT-YS70"}.issubset(reasons)
+        assert {"legal_entity_name", "DT-YT800", "DT-YS70"}.issubset(reasons)
 
         # Legacy knowledge_items preserved intact
         with db._connect() as conn:

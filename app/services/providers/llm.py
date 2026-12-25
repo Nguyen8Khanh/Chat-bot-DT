@@ -72,12 +72,18 @@ class GroqLLMProvider(LLMProvider):
     def build_chat_model(self) -> Any:
         from langchain_groq import ChatGroq
 
+        effective_max_tokens = (
+            max(self._max_tokens, 1400)
+            if "gpt-oss" in self._model.lower()
+            else self._max_tokens
+        )
         return ChatGroq(
             groq_api_key=self._api_key,
             model_name=self._model,
             temperature=self._temperature,
-            max_tokens=self._max_tokens,
+            max_tokens=effective_max_tokens,
             request_timeout=self._timeout_seconds,
+            max_retries=0,
         )
 
 

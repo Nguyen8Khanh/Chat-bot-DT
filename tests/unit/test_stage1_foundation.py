@@ -9,6 +9,17 @@ import pytest
 
 from app.config import Settings
 from app.db import Database
+from app.db_migrations import (
+    _migration_001_enterprise_tables,
+    _migration_002_consultation_knowledge_tables,
+    _migration_003_conversation_contexts,
+    _migration_004_handoff_requests,
+    _migration_005_tool_execution_lease,
+    _migration_006_orders_draft_order_id,
+    _migration_008_widget_configs,
+    _migration_009_stage2_session_state_and_metrics,
+)
+from app.services.consultation.handoff_service import HandoffService
 from app.services.providers import (
     GoogleSheetOrderSink,
     GroqLLMProvider,
@@ -118,7 +129,7 @@ def test_migrations_idempotent_foreign_keys_and_existing_data_preserved(tmp_path
             assert conn.execute("SELECT COUNT(*) FROM chat_messages").fetchone()[0] == orig_messages
 
             versions = [r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-            assert versions == ["001", "002", "003", "004", "005", "006", "007"]
+            assert versions == ["001", "002", "003", "004", "005", "006", "007", "008", "009", "010"]
 
             tables = {
                 r[0]
@@ -134,7 +145,9 @@ def test_migrations_idempotent_foreign_keys_and_existing_data_preserved(tmp_path
                 "messenger_queue",
                 "chat_metrics",
                 "team_api_keys",
+                "handoff_events",
                 "widget_configs",
+                "session_states",
             }:
                 assert expected in tables
 
@@ -159,8 +172,113 @@ def test_concurrent_multiprocess_migrations(tmp_path: Path) -> None:
     with ProcessPoolExecutor(max_workers=2) as pool:
         f1 = pool.submit(_init_db_in_worker, db_file)
         f2 = pool.submit(_init_db_in_worker, db_file)
-        assert f1.result(timeout=20) == ["001", "002", "003", "004", "005", "006", "007"]
-        assert f2.result(timeout=20) == ["001", "002", "003", "004", "005", "006", "007"]
+        assert f1.result(timeout=20) == ["001", "002", "003", "004", "005", "006", "007", "008", "009", "010"]
+        assert f2.result(timeout=20) == ["001", "002", "003", "004", "005", "006", "007", "008", "009", "010"]
+
+
+def test_migration_010_repairs_legacy_007_widget_configs_collision(tmp_path: Path) -> None:
+    db_file = tmp_path / "collided_007.db"
+    with sqlite3.connect(db_file) as raw_conn:
+        raw_conn.executescript(
+            """
+            CREATE TABLE knowledge_items (
+                id TEXT PRIMARY KEY, team_id TEXT NOT NULL, title TEXT NOT NULL,
+                content TEXT NOT NULL, item_type TEXT NOT NULL DEFAULT 'prompt',
+                category TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '[]',
+                source TEXT NOT NULL DEFAULT 'manual', is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, team_id TEXT NOT NULL,
+                user_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+                role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE TABLE support_escalations (
+                id TEXT PRIMARY KEY, team_id TEXT NOT NULL, user_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL, channel TEXT NOT NULL DEFAULT 'API',
+                reason TEXT NOT NULL, customer_message TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'Chờ xử lý',
+                sheet_synced INTEGER NOT NULL DEFAULT 0, sheet_error TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE schema_migrations (
+                version TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at TEXT NOT NULL
+            );
+            """
+        )
+        for version, name, fn in (
+            ("001", "initial_enterprise_tables", _migration_001_enterprise_tables),
+            ("002", "consultation_knowledge_tables", _migration_002_consultation_knowledge_tables),
+            ("003", "conversation_contexts", _migration_003_conversation_contexts),
+            ("004", "handoff_requests", _migration_004_handoff_requests),
+            ("005", "tool_execution_lease", _migration_005_tool_execution_lease),
+            ("006", "orders_draft_order_id", _migration_006_orders_draft_order_id),
+            ("007", "widget_configs", _migration_008_widget_configs),
+            ("008", "widget_configs", _migration_008_widget_configs),
+            ("009", "stage2_session_state_and_metrics", _migration_009_stage2_session_state_and_metrics),
+        ):
+            fn(raw_conn)
+            raw_conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                (version, name, "2026-12-20T00:00:00+00:00"),
+            )
+        raw_conn.commit()
+
+        tables_before = {
+            r[0]
+            for r in raw_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        ho_cols_before = {
+            str(r[1])
+            for r in raw_conn.execute("PRAGMA table_info(handoff_requests)").fetchall()
+        }
+        assert "handoff_events" not in tables_before
+        assert "accepted_by" not in ho_cols_before
+
+    db = Database(str(db_file))
+    try:
+        conn = db._connect()
+        try:
+            versions = [
+                r[0]
+                for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
+            ]
+            assert "010" in versions
+
+            tables_after = {
+                r[0]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            assert "handoff_events" in tables_after
+
+            ho_cols_after = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(handoff_requests)").fetchall()
+            }
+            for col in ("accepted_by", "accepted_at", "closed_by", "closed_at", "close_reason"):
+                assert col in ho_cols_after
+        finally:
+            db._close_conn(conn)
+
+        service = HandoffService(db)
+        ho = service.create_handoff(
+            team_id="dtfood",
+            user_id="wuser_test",
+            conversation_id="wconv_test",
+            customer_need="Cho mình gặp nhân viên hỗ trợ",
+            reason="human_request",
+        )
+        assert ho["id"].startswith("HO-")
+
+        listed = service.list_handoffs("dtfood")
+        assert any(item["id"] == ho["id"] for item in listed)
+
+        events = service.list_events("dtfood", ho["id"])
+        assert any(evt["event_type"] == "created" for evt in events)
+    finally:
+        db.close()
 
 
 def test_provider_capability_contracts() -> None:

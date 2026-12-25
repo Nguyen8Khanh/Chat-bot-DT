@@ -3,12 +3,113 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 from functools import lru_cache
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _normalize_litestream_endpoint(raw: str, bucket: str = "") -> str:
+    """Normalize an S3/R2 endpoint URL without query/fragment, trailing slash, or redundant bucket path."""
+    value = raw.strip()
+    if not value:
+        return ""
+
+    scheme_match = re.match(r"^(https?)://", value, flags=re.IGNORECASE)
+    if scheme_match:
+        scheme = scheme_match.group(1).lower()
+        rest = value[scheme_match.end() :]
+    else:
+        scheme = "https"
+        rest = value
+
+    rest = re.sub(r"^(?:https?://|/)+", "", rest, flags=re.IGNORECASE)
+    no_query = re.split(r"[?#]", rest, maxsplit=1)[0]
+    if "/" in no_query:
+        authority, path_tail = no_query.split("/", 1)
+        path = f"/{path_tail}"
+    else:
+        authority = no_query
+        path = ""
+
+    if not authority:
+        return ""
+
+    path = path.rstrip("/")
+    if authority.startswith("[") and "]" in authority:
+        host = authority[: authority.index("]") + 1].lower()
+    else:
+        host = authority.split(":", 1)[0].lower()
+
+    trimmed_bucket = bucket.strip()
+    if host.endswith(".r2.cloudflarestorage.com"):
+        path = ""
+    elif trimmed_bucket and path == f"/{trimmed_bucket}":
+        path = ""
+
+    return f"{scheme}://{authority}{path}"
+
+
+def _is_litestream_replicator_running(
+    *,
+    proc_root: Path = Path("/proc"),
+    start_pid: int | None = None,
+) -> bool:
+    """Return True if a live ancestor process is running `litestream replicate`."""
+    if not proc_root.is_dir():
+        return False
+
+    pid = os.getpid() if start_pid is None else start_pid
+    visited: set[int] = set()
+
+    while pid > 0 and pid not in visited and len(visited) < 64:
+        visited.add(pid)
+        proc_dir = proc_root / str(pid)
+        try:
+            stat_text = (proc_dir / "stat").read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return False
+
+        rparen = stat_text.rfind(")")
+        if rparen == -1:
+            return False
+        after = stat_text[rparen + 1 :].strip().split()
+        if len(after) < 2:
+            return False
+
+        state = after[0]
+        try:
+            ppid = int(after[1])
+        except ValueError:
+            return False
+
+        if state != "Z":
+            try:
+                cmdline_raw = (proc_dir / "cmdline").read_bytes()
+            except OSError:
+                cmdline_raw = b""
+            args = [
+                arg
+                for arg in cmdline_raw.decode("utf-8", errors="ignore").split("\x00")
+                if arg
+            ]
+            if (
+                args
+                and PurePosixPath(args[0]).name == "litestream"
+                and "replicate" in args[1:]
+            ):
+                return True
+
+        if pid == 1 or ppid <= 0 or ppid == pid:
+            break
+        pid = ppid
+
+    return False
 
 
 class Settings(BaseSettings):
@@ -45,10 +146,14 @@ class Settings(BaseSettings):
     llm_fallback_enabled: bool = True
     llm_fallback_models: str = ""
     llm_fallback_providers: str = ""
-    llm_timeout_seconds: float = 30.0
+    llm_timeout_seconds: float = 12.0
     llm_max_retries: int = 2
     llm_circuit_breaker_enabled: bool = True
-    llm_single_pass_info_rag: bool = False
+    llm_single_pass_info_rag: bool = True
+    use_llm_router: bool = False
+    llm_router_model: str = "openai/gpt-oss-20b"
+    llm_router_timeout_seconds: float = 4.5
+    llm_router_max_tokens: int = 550
 
     embedding_provider: str = "none"
     embedding_model: str = ""
@@ -97,6 +202,8 @@ class Settings(BaseSettings):
     page_access_token: str = ""
     verify_token: str = ""
     messenger_app_secret: str = ""
+    messenger_app_id: str = ""
+    staff_messenger_psids: str = ""
     messenger_queue_backend: str = "sqlite"
     messenger_debounce_seconds: float = 3.0
     messenger_max_wait_seconds: float = 8.0
@@ -126,6 +233,8 @@ class Settings(BaseSettings):
     google_credentials_json: str = ""
     google_support_sheet_name: str = "Cần hỗ trợ"
     escalation_cooldown_minutes: int = 30
+    handoff_max_per_hour: int = 3
+    handoff_duplicate_reply_cooldown_seconds: int = 120
 
     keepalive_enabled: str = "auto"
     keepalive_url: str = ""
@@ -134,6 +243,74 @@ class Settings(BaseSettings):
     keepalive_timeout_seconds: float = 10.0
     keepalive_retry_delay_seconds: float = 3.0
     render_external_url: str = ""
+
+    litestream_enabled: str = "auto"
+    litestream_bucket: str = ""
+    litestream_endpoint: str = ""
+    r2_account_id: str = ""
+    litestream_region: str = "auto"
+    litestream_path: str = "chatbot.db"
+    litestream_access_key_id: str = ""
+    litestream_secret_access_key: str = ""
+    litestream_sync_interval: str = "1s"
+
+    @field_validator("litestream_enabled", mode="before")
+    @classmethod
+    def normalize_litestream_enabled(cls, value: object) -> str:
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        normalized = "" if value is None else str(value).strip().lower()
+        if normalized in {"true", "1", "yes", "on"}:
+            return "true"
+        if normalized in {"false", "0", "no", "off"}:
+            return "false"
+        if normalized in {"", "auto"}:
+            return "auto"
+        raise ValueError(
+            f"Invalid LITESTREAM_ENABLED value {value!r}; expected auto, true, or false."
+        )
+
+    def resolved_litestream_endpoint(self) -> str:
+        """Return the effective S3-compatible Litestream endpoint URL."""
+        bucket = self.litestream_bucket.strip()
+        explicit = self.litestream_endpoint.strip()
+        if explicit:
+            return _normalize_litestream_endpoint(explicit, bucket)
+        account_id = self.r2_account_id.strip()
+        if account_id:
+            if "://" in account_id or "." in account_id or "/" in account_id:
+                return _normalize_litestream_endpoint(account_id, bucket)
+            return f"https://{account_id}.r2.cloudflarestorage.com"
+        return ""
+
+    def litestream_configured(self) -> bool:
+        """Return True when all required Litestream R2/S3 settings are present."""
+        return bool(
+            self.litestream_bucket.strip()
+            and self.resolved_litestream_endpoint()
+            and self.litestream_access_key_id.strip()
+            and self.litestream_secret_access_key.strip()
+        )
+
+    @property
+    def litestream_active(self) -> bool:
+        """Return True only when Litestream is enabled, configured, and actively replicating."""
+        if self.litestream_enabled == "false" or not self.litestream_configured():
+            return False
+        return _is_litestream_replicator_running()
+
+    def litestream_status(self) -> dict[str, Any]:
+        """Return non-sensitive Litestream configuration and runtime status."""
+        return {
+            "enabled_mode": self.litestream_enabled,
+            "configured": self.litestream_configured(),
+            "active": self.litestream_active,
+            "bucket_configured": bool(self.litestream_bucket.strip()),
+            "endpoint_configured": bool(self.resolved_litestream_endpoint()),
+            "region": self.litestream_region.strip() or "auto",
+            "path": self.litestream_path.strip() or "chatbot.db",
+            "sync_interval": self.litestream_sync_interval.strip() or "1s",
+        }
 
     @field_validator("keepalive_enabled", mode="before")
     @classmethod

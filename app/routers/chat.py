@@ -12,10 +12,15 @@ from app.schemas import (
 )
 from app.services.chat_service import ChatService
 
-router = APIRouter(prefix="/v1", tags=["Chat"])
+router = APIRouter(prefix="/v1", tags=["Chat & Hội thoại"])
 
 
-@router.post("/chat", response_model=ChatResponse)
+@router.post(
+    "/chat",
+    response_model=ChatResponse,
+    summary="Gửi tin nhắn cho Chatbot AI",
+    description="Gửi câu hỏi của người dùng tới Chatbot AI (hỗ trợ RAG, xử lý đơn hàng và chuyển tiếp nhân viên). Dùng tùy chọn API key để xác định team.",
+)
 def chat_endpoint(
     payload: ChatRequest,
     request: Request,
@@ -30,7 +35,12 @@ def chat_endpoint(
     )
 
 
-@router.get("/conversations/{conversation_id}", response_model=ConversationHistoryResponse)
+@router.get(
+    "/conversations/{conversation_id}",
+    response_model=ConversationHistoryResponse,
+    summary="Lấy lịch sử hội thoại",
+    description="Tra cứu tối đa 100 tin nhắn gần nhất của một phiên hội thoại theo `conversation_id` và `user_id`.",
+)
 def get_conversation_history(
     conversation_id: str,
     request: Request,

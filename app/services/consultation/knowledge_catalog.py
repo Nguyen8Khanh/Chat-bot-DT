@@ -86,6 +86,30 @@ def _classify_faq_group(category: str, title: str, content: str) -> str:
     return "faq"
 
 
+def normalize_retail_spec_unit(
+    sku: str | None,
+    name: str | None,
+    price_type: str | None,
+    raw_spec_unit: str | None,
+) -> str:
+    """Normalize ambiguous retail_vat spec units (e.g. 'hũ' -> 'lốc 6 hũ') without altering case_vat."""
+    raw = str(raw_spec_unit or "").strip()
+    if "retail" not in str(price_type or "").lower():
+        return raw
+    sku_u = str(sku or "").strip().upper()
+    name_l = str(name or "").strip().lower()
+    m_jars = re.search(r"(\d+)\s*h[ũu]\b", name_l)
+    jar_suffix = f" {m_jars.group(1)} hũ" if m_jars else ""
+
+    if "lốc" in name_l or re.search(r"L\d+$", sku_u):
+        return f"lốc{jar_suffix}".strip()
+    if "hộp quà" in name_l or sku_u.endswith("HQ"):
+        return f"hộp quà{jar_suffix}".strip()
+    if "khay" in name_l or re.search(r"C\d*$", sku_u):
+        return f"khay{jar_suffix}".strip()
+    return raw
+
+
 class KnowledgeCatalogService:
     """Manages structured product catalog, pricing, valid promotions, conflicts, and cache sync."""
 
@@ -509,7 +533,7 @@ class KnowledgeCatalogService:
                     ).fetchall()
                 ]
                 ref_day = (as_of_date or date.today().isoformat())[:10]
-                prod["prices"] = [
+                raw_prices = [
                     dict(r)
                     for r in conn.execute(
                         """
@@ -522,6 +546,14 @@ class KnowledgeCatalogService:
                         (team_id, product_id, ref_day, ref_day),
                     ).fetchall()
                 ]
+                for pr_row in raw_prices:
+                    pr_row["spec_unit"] = normalize_retail_spec_unit(
+                        prod.get("sku"),
+                        prod.get("name"),
+                        pr_row.get("price_type"),
+                        pr_row.get("spec_unit"),
+                    )
+                prod["prices"] = raw_prices
             finally:
                 self.db._close_conn(conn)
 
@@ -701,7 +733,9 @@ class KnowledgeCatalogService:
                             team_id=team_id,
                             product_id=pid,
                             price_type="retail_vat",
-                            spec_unit=pkg_form or "đơn vị",
+                            spec_unit=normalize_retail_spec_unit(
+                                sku, prod_name, "retail_vat", pkg_form or "đơn vị"
+                            ),
                             amount_vnd=retail_vnd,
                             vat_included=True,
                             valid_from="2026-12-01",
@@ -869,7 +903,9 @@ class KnowledgeCatalogService:
                             team_id=team_id,
                             product_id=pid,
                             price_type="retail_vat",
-                            spec_unit=pkg_form or "đơn vị",
+                            spec_unit=normalize_retail_spec_unit(
+                                sku, prod_name, "retail_vat", pkg_form or "đơn vị"
+                            ),
                             amount_vnd=retail_vnd,
                             vat_included=True,
                             valid_from="2026-12-01",
