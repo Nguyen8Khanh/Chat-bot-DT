@@ -622,7 +622,8 @@ def test_commit5_part_a_six_live_fixes(tmp_path: Path) -> None:
     repaired_q8 = ResponseGuardrail.validate(bad_q8_reply, d_q8, query=q8)
     assert repaired_q8.is_safe and repaired_q8.repaired
     assert "36–48 giờ" in repaired_q8.final_reply
-    assert "ĐƯỢC **Freeship toàn quốc**" in repaired_q8.final_reply
+    assert "ĐƯỢC Freeship toàn quốc" in repaired_q8.final_reply
+    assert "**" not in repaired_q8.final_reply
     assert "chưa đạt ngưỡng Freeship" not in repaired_q8.final_reply
 
     # 4. Q12: normalize Zalo 0833.41.6868 -> PKD 0833.41.6868 and deduplicate escalation notice

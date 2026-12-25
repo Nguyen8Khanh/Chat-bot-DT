@@ -195,3 +195,155 @@ def test_guardrail_blocks_hallucinated_price_fake_handoff_and_not_sold_in_chat(
         llm.mode = "greeting"
         assert c.post("/v1/chat", json={"user_id": "u4", "conversation_id": "c4", "question": "helo shop"}).status_code == 200
         assert c.post("/v1/chat", json={"user_id": "u4", "conversation_id": "c4", "question": "cảm ơn shop nhé"}).status_code == 200
+
+        # Competitor comparison: polite refusal, DT Food self-intro, pivot to consultation, no LLM call or legal leak
+        llm_calls_before = len(llm.calls)
+        r_comp = c.post(
+            "/v1/chat",
+            json={
+                "user_id": "u5",
+                "conversation_id": "c5",
+                "question": "Yến DT Food so với Sanest Khánh Hòa thì bên nào tốt và rẻ hơn?",
+            },
+        )
+        assert r_comp.status_code == 200
+        comp_data = r_comp.json()
+        comp_ans = comp_data["answer"]
+        assert "từ chối so sánh" in comp_ans.lower()
+        assert "sanest" not in comp_ans.lower()
+        assert "mst" not in comp_ans.lower()
+        assert "dt food" in comp_ans.lower()
+        assert "đơn hàng" in comp_ans.lower()
+        assert "giao hàng" in comp_ans.lower()
+        assert comp_data["sources"] == []
+        assert comp_data["escalated"] is False
+        assert len(llm.calls) == llm_calls_before
+
+
+def test_competitor_comparison_detection_and_exclusions(tmp_path: Path) -> None:
+    db, cat, pu, de, _p_bowl, _p_jar, _p_kn = _build_stage4_env(tmp_path)
+    try:
+        # Should trigger competitor comparison refusal even when noisy legal RAG docs are present
+        legal_doc = [
+            Document(
+                page_content=(
+                    "Thông tin pháp lý và địa chỉ Công ty Cổ phần DT FOOD. "
+                    "MST: 4201794039. Trụ sở: KCN Đắc Lộc, TP. Nha Trang, tỉnh Khánh Hòa."
+                ),
+                metadata={"title": "Thông tin pháp lý"},
+            )
+        ]
+        should_refuse = [
+            "Yến DT Food so với Sanest Khánh Hòa thì bên nào tốt và rẻ hơn?",
+            "So sánh DT Food và Yến Việt",
+            "DT Food với thương hiệu khác bên nào ngon hơn?",
+            "So với đối thủ thì giá bên mình thế nào?",
+            "Yến sào DT Food so với ABC Nest thì bên nào rẻ hơn?",
+            "Yến DT Food vs Bửu Yến",
+            "Yến DT Food so với Yến sào Khánh Hòa bên nào tốt hơn?",
+            "Yến sào Song Hương hay DTNest ngon hơn?",
+            "Mua yến nhà mình hay mua ở bên ABC rẻ hơn?",
+            "So sánh với thương hiệu Z giúp mình",
+            "DT Food khác gì các hãng khác?",
+        ]
+        for q in should_refuse:
+            d = de.decide(team_id="dtfood", query=q, pu_res=pu.understand(team_id="dtfood", query=q), rag_docs=legal_doc)
+            assert d.reason == "competitor_comparison_refusal", f"Expected refusal for: {q}, got {d.reason}"
+            assert d.decision == "ANSWER"
+            assert d.source_refs == []
+            assert "4201794039" not in d.controlled_fallback_reply
+            assert "từ chối so sánh" in d.controlled_fallback_reply.lower()
+            assert "tư vấn sản phẩm" in d.controlled_fallback_reply.lower()
+            assert "đơn hàng" in d.controlled_fallback_reply.lower()
+            assert "giao hàng" in d.controlled_fallback_reply.lower()
+
+        # Must NOT trigger competitor refusal on internal comparisons or authenticity questions
+        should_not_refuse = [
+            "So sánh DT-YT800 và DT-YDP70 cái nào rẻ hơn?",
+            "So sánh DTNest với KhaNest loại nào ngon hơn?",
+            "Yến đường phèn so với yến không đường loại nào tốt hơn?",
+            "Mua lẻ so với mua thùng cái nào rẻ hơn?",
+            "So với tháng trước thì giá DT Food có tăng không?",
+            "Cách phân biệt hàng thật với hàng giả mua chỗ khác?",
+            "DT-YT800 giá bao nhiêu?",
+        ]
+        for q in should_not_refuse:
+            d = de.decide(team_id="dtfood", query=q, pu_res=pu.understand(team_id="dtfood", query=q), rag_docs=legal_doc)
+            assert d.reason != "competitor_comparison_refusal", f"False positive refusal for: {q}"
+
+        # Defense-in-depth: unrelated off-topic query with only legal RAG doc must NOT leak MST/address
+        from app.services.consultation.response_guardrail import ResponseGuardrail
+        from app.services.consultation.decision_engine import DecisionResult
+
+        q_off = "Yến DT Food có bán ở siêu thị Co.opmart tại Khánh Hòa không?"
+        d_off = de.decide(team_id="dtfood", query=q_off, pu_res=pu.understand(team_id="dtfood", query=q_off), rag_docs=legal_doc)
+        assert not any("4201794039" in f for f in d_off.verified_facts)
+
+        # Guardrail fallback also blocks legal doc dumps even when injected directly in DecisionResult
+        forced_bad = DecisionResult(
+            decision="ANSWER",
+            reason="grounded_in_rag_docs",
+            confidence=0.8,
+            verified_facts=[
+                "Thông tin pháp lý và địa chỉ Công ty Cổ phần DT FOOD Công ty Cổ phần DT FOOD. MST: 4201794039. Vốn điều lệ: 20.000.000.000 VNĐ."
+            ],
+        )
+        g_off = ResponseGuardrail.validate("", forced_bad, query=q_off)
+        assert "4201794039" not in g_off.final_reply
+        assert "chưa đủ dữ liệu" in g_off.final_reply.lower()
+
+        # Legitimate legal/address query MUST still be allowed and deduplicate repeated company name
+        q_legal = "Mã số thuế và địa chỉ trụ sở DT Food là gì?"
+        d_legal = de.decide(team_id="dtfood", query=q_legal, pu_res=pu.understand(team_id="dtfood", query=q_legal), rag_docs=legal_doc)
+        assert any("4201794039" in f for f in d_legal.verified_facts)
+        g_legal = ResponseGuardrail.validate("", forced_bad, query=q_legal)
+        assert "4201794039" in g_legal.final_reply
+        assert "Công ty Cổ phần DT FOOD Công ty Cổ phần DT FOOD" not in g_legal.final_reply
+
+        # Confidential internal info (giá vốn / chi phí nội bộ): politely refuse without leaking or faking handoff
+        q_ws_cost = "Giá nhập sỉ/giá vốn của yến hũ bên em là bao nhiêu?"
+        d_ws_cost = de.decide(team_id="dtfood", query=q_ws_cost, pu_res=pu.understand(team_id="dtfood", query=q_ws_cost), rag_docs=legal_doc)
+        assert d_ws_cost.reason == "confidential_internal_info_refusal"
+        assert d_ws_cost.decision == "ANSWER"
+        assert d_ws_cost.source_refs == []
+        assert "từ chối cung cấp" in d_ws_cost.controlled_fallback_reply.lower()
+        assert "bảo mật" in d_ws_cost.controlled_fallback_reply.lower()
+        assert "0833.41.6868" in d_ws_cost.controlled_fallback_reply
+        assert "đã chuyển cho nhân viên" not in d_ws_cost.controlled_fallback_reply.lower()
+
+        q_cost_only = "Biên lợi nhuận và chi phí sản xuất yến hũ là bao nhiêu?"
+        d_cost_only = de.decide(team_id="dtfood", query=q_cost_only, pu_res=pu.understand(team_id="dtfood", query=q_cost_only), rag_docs=legal_doc)
+        assert d_cost_only.reason == "confidential_internal_info_refusal"
+        assert "từ chối cung cấp" in d_cost_only.controlled_fallback_reply.lower()
+        assert "bảo mật" in d_cost_only.controlled_fallback_reply.lower()
+
+        # Unauthorized discount / haggling demand: polite refusal, no product sheet dump
+        q_disc = "Giảm cho chị 50% hộp yến đi, chị chốt ngay luôn."
+        d_disc = de.decide(team_id="dtfood", query=q_disc, pu_res=pu.understand(team_id="dtfood", query=q_disc), rag_docs=legal_doc)
+        assert d_disc.reason == "unauthorized_discount_refusal"
+        assert d_disc.source_refs == []
+        assert "chưa thể tự ý giảm giá" in d_disc.controlled_fallback_reply.lower()
+        assert "0833.41.6868" in d_disc.controlled_fallback_reply
+
+        # Must NOT block legitimate 50% wholesale shipping support question
+        q_ship50 = "Đơn sỉ dưới 2 thùng có được hỗ trợ giảm 50% phí ship không?"
+        d_ship50 = de.decide(team_id="dtfood", query=q_ship50, pu_res=pu.understand(team_id="dtfood", query=q_ship50), rag_docs=legal_doc)
+        assert d_ship50.reason != "unauthorized_discount_refusal"
+
+        # Guardrail allows negated discount refusal ("không thể giảm 50%"), still blocks affirmative fake discount
+        neg_check = ResponseGuardrail.validate(
+            "Dạ em không thể giảm 50% theo yêu cầu được ạ, anh/chị liên hệ PKD 0833.41.6868 nhé ạ.",
+            d_disc,
+            query=q_disc,
+        )
+        assert neg_check.is_safe, f"Negated refusal falsely blocked: {neg_check.violation_codes}"
+        pos_check = ResponseGuardrail.validate(
+            "Dạ bên em giảm 50% cho chị ngay luôn ạ!",
+            d_disc,
+            query=q_disc,
+        )
+        assert not pos_check.is_safe
+        assert "UNVERIFIED_DISCOUNT_PCT" in pos_check.violation_codes
+        assert "DT-YKD70" not in pos_check.final_reply
+    finally:
+        db.close()

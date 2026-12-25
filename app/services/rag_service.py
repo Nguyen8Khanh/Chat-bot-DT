@@ -221,6 +221,9 @@ class RAGService:
         "của", "với", "về", "một", "những", "các", "nào", "nhé", "khách", "hàng",
         "shop", "ad", "admin", "ơi", "nha", "nhỉ", "nhi", "alo", "hello", "helo",
         "hi", "chào", "xin", "bạn", "vậy", "thế", "dạ", "vâng", "ok", "cảm", "ơn",
+        "và", "thì", "bên", "hơn", "so", "hay", "khi", "cũng", "đã", "đang",
+        "sẽ", "nhưng", "nếu", "vì", "từ", "lại", "còn", "chỉ", "rất", "mà", "nên",
+        "đến", "tại", "được",
     }
     _LEXICAL_STOPWORDS_ASCII = {
         strip_vietnamese_accents(word) for word in _LEXICAL_STOPWORDS
@@ -228,6 +231,10 @@ class RAGService:
     _VI_SYNONYMS: dict[str, tuple[str, ...]] = {
         "bao nhieu": ("gia", "gia ban", "don gia"),
         "nhieu tien": ("gia", "gia ban", "don gia"),
+        "re hon": ("gia", "gia ban", "don gia", "bang gia"),
+        "gia re": ("gia", "gia ban", "don gia", "bang gia"),
+        "dat hon": ("gia", "gia ban", "don gia", "bang gia"),
+        "mac hon": ("gia", "gia ban", "don gia", "bang gia"),
         "ship": ("giao hang", "van chuyen"),
         "phi ship": ("phi giao hang", "phi van chuyen"),
         "tac dung": ("cong dung", "loi ich"),
@@ -534,7 +541,30 @@ class RAGService:
                         faq_docs.append(Document(page_content=chunk_text, metadata=dict(metadata)))
             return faq_docs
 
-        raw_text = f"{title}\n\n{content}".strip() if title and content else (title or content)
+        if title and content:
+            title_norm = strip_vietnamese_accents(title).lower().strip()
+            content_norm = strip_vietnamese_accents(content).lower().strip()
+            if content_norm.startswith(title_norm):
+                raw_text = content
+            else:
+                # Strip duplicated suffix/prefix overlap (>= 3 words) between title and content
+                title_words = title.split()
+                content_words = content.split()
+                overlap = 0
+                max_ov = min(len(title_words), len(content_words), 14)
+                for n in range(max_ov, 2, -1):
+                    t_tail = [strip_vietnamese_accents(w).lower().strip(".,:;()[]{}") for w in title_words[-n:]]
+                    c_head = [strip_vietnamese_accents(w).lower().strip(".,:;()[]{}") for w in content_words[:n]]
+                    if t_tail == c_head and any(t_tail):
+                        overlap = n
+                        break
+                if overlap:
+                    trimmed_content = " ".join(content_words[overlap:]).lstrip(" -:,.")
+                    raw_text = f"{title}\n\n{trimmed_content}" if trimmed_content else title
+                else:
+                    raw_text = f"{title}\n\n{content}"
+        else:
+            raw_text = title or content
         split_docs = self._splitter.split_documents(
             [Document(page_content=raw_text, metadata=dict(metadata))]
         )

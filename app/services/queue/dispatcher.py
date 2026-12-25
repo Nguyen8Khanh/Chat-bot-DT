@@ -12,6 +12,7 @@ import requests
 
 from app.config import Settings
 
+from app.core.text_sanitizer import sanitize_plain_text
 if TYPE_CHECKING:
     from app.services.chat_service import ChatService
 
@@ -132,6 +133,7 @@ class MessengerDispatcher:
             logger.debug("Sender action %s failed for %s", action, recipient_id, exc_info=True)
 
     def send_text(self, recipient_id: str, text: str) -> None:
+        text = sanitize_plain_text(text)
         for chunk in split_messenger_text(text, max_length=2000):
             self._post_graph(
                 {

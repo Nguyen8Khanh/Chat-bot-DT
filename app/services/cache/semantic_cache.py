@@ -13,6 +13,7 @@ from typing import Any, Callable
 from app.services.rag_service import strip_vietnamese_accents
 
 
+from app.core.text_sanitizer import sanitize_plain_text
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
     if not a or not b or len(a) != len(b):
         return 0.0
@@ -173,7 +174,7 @@ class SemanticAnswerCache:
             if best_key is not None and best_answer is not None:
                 self._entries.move_to_end(best_key)
                 self.hits += 1
-                return best_answer
+                return sanitize_plain_text(best_answer)
 
             self.misses += 1
             return None
@@ -190,7 +191,8 @@ class SemanticAnswerCache:
     ) -> bool:
         if not self.enabled:
             return False
-        if not self.is_eligible(question, answer, has_history_context=has_history_context):
+        clean_answer = sanitize_plain_text(answer)
+        if not self.is_eligible(question, clean_answer, has_history_context=has_history_context):
             with self._lock:
                 self.rejected += 1
             return False
@@ -208,7 +210,7 @@ class SemanticAnswerCache:
             knowledge_version=knowledge_version,
             index_version=index_version,
             question=question.strip(),
-            answer=answer.strip(),
+            answer=clean_answer,
             embedding=vec,
             expires_at=time.monotonic() + self.ttl_seconds,
         )

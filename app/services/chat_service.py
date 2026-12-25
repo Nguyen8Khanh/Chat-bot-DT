@@ -85,7 +85,9 @@ logger = logging.getLogger(__name__)
 FALLBACK_SYSTEM_PROMPT = (
     "Bạn là Trợ lý AI bán hàng và chăm sóc khách hàng chuyên nghiệp. "
     "Hãy trả lời lịch sự, chính xác dựa trên kho kiến thức của đội ngũ. "
-    "Luôn dùng công cụ `search_team_knowledge` để tra cứu thông tin khi cần."
+    "Luôn dùng công cụ `search_team_knowledge` để tra cứu thông tin khi cần. "
+    "Chỉ trả lời bằng văn bản thuần; KHÔNG dùng Markdown hay HTML "
+    "(**, *, __, _, ~~, ###, `, ```, bảng |---|, ---, [chữ](link), <b>, <br>)."
 )
 
 
@@ -3304,6 +3306,47 @@ class ChatService:
                         created_at=resp_created_at,
                     )
 
+                if decision_res is not None and decision_res.reason in {
+                    "competitor_comparison_refusal",
+                    "confidential_internal_info_refusal",
+                    "unauthorized_discount_refusal",
+                }:
+                    refusal_answer = decision_res.controlled_fallback_reply
+                    is_refusal_safe, guarded_refusal = ResponseDecisionEngine.validate_llm_reply(
+                        refusal_answer, decision_res, query=clean_question
+                    )
+                    if not is_refusal_safe:
+                        refusal_answer = guarded_refusal
+                    self.db.append_message(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        role="user",
+                        content=clean_question,
+                    )
+                    saved_refusal = self.db.append_message(
+                        team_id=team_id,
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        role="assistant",
+                        content=refusal_answer,
+                    )
+                    _record_metric()
+                    return ChatResponse(
+                        user_id=clean_user_id,
+                        conversation_id=clean_conv_id,
+                        team_id=team_id,
+                        welcome_message=(
+                            self.settings.first_time_greeting_with_question_text
+                            if (is_brand_new and not greeting_already_sent)
+                            else None
+                        ),
+                        answer=refusal_answer,
+                        sources=[],
+                        escalated=False,
+                        created_at=saved_refusal["created_at"],
+                    )
+
                 consultation_suffix = ""
                 if decision_res is not None and pu_res is not None:
                     decision_block = (
@@ -3669,10 +3712,7 @@ class ChatService:
                             clean_conv_id,
                         )
 
-                if (
-                    (greeting_already_sent or not is_brand_new)
-                    and not self._is_pure_greeting_or_intro_block(answer)
-                ):
+                if not self._is_pure_greeting_or_intro_block(answer):
                     answer = self._strip_redundant_greeting_prefix(answer)
                     answer = _strip_repeated_ai_intro(answer, clean_question)
 

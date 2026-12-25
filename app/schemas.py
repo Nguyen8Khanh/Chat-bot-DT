@@ -7,8 +7,9 @@ import re
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.core.text_sanitizer import sanitize_plain_text
 KnowledgeType = Literal["prompt", "document", "faq", "policy"]
 EscalationReason = Literal["human_request", "complaint", "uncertain"]
 WidgetPosition = Literal["bottom-right", "bottom-left"]
@@ -273,6 +274,16 @@ class ChatResponse(BaseModel):
     handoff_status: str | None = None
     handoff_taken_over: bool = False
 
+    @field_validator("answer", mode="after")
+    @classmethod
+    def _clean_answer_markdown(cls, value: str) -> str:
+        return sanitize_plain_text(value)
+
+    @field_validator("welcome_message", mode="after")
+    @classmethod
+    def _clean_welcome_markdown(cls, value: str | None) -> str | None:
+        return sanitize_plain_text(value) if value is not None else None
+
 
 class ConversationMessage(BaseModel):
     """Single message stored in conversation history."""
@@ -280,6 +291,12 @@ class ConversationMessage(BaseModel):
     role: str
     content: str
     created_at: str
+
+    @model_validator(mode="after")
+    def _clean_assistant_markdown(self) -> "ConversationMessage":
+        if self.role == "assistant":
+            self.content = sanitize_plain_text(self.content)
+        return self
 
 
 class ConversationHistoryResponse(BaseModel):

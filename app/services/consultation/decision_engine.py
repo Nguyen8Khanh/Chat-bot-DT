@@ -74,6 +74,177 @@ class ResponseDecisionEngine:
         "alo", "alooo", "chao", "xin chao", "shop oi", "dt food oi",
         "cam on", "cam on shop", "cam on shop nhe", "thank", "thanks", "tam biet", "bye",
     }
+    _KNOWN_COMPETITOR_MARKERS = (
+        "sanest", "sanvinest", "savinest", "sannest",
+        "yen viet", "buu yen", "song yen", "hoang yen", "thien hoang",
+        "loi yen", "nest100", "anpha", "wins nest", "win s nest",
+        "song huong", "thien viet",
+        "yen sao sai gon", "yen sao nha trang", "yen sao can gio",
+        "yen sao binh dinh", "yen sao ha noi", "yen sao phu quoc",
+        "yen sao dong thap",
+    )
+    _GENERIC_COMPETITOR_MARKERS = (
+        "doi thu", "hang khac", "ben khac", "thuong hieu khac",
+        "cong ty khac", "noi khac", "cho khac", "shop khac",
+        "ben kia", "hang kia", "thuong hieu ngoai", "ben ngoai",
+        "nha san xuat khac", "brand khac", "cac hang khac", "cac thuong hieu khac",
+        "other brand", "competitor", "competitors",
+    )
+    _COMPARISON_MARKERS = (
+        "so voi", "so sanh", "ben nao tot", "ben nao re", "ben nao ngon",
+        "ben nao uy tin", "ben nao chat luong", "ben nao dang mua",
+        "hang nao tot", "hang nao re", "hang nao ngon", "hang nao uy tin",
+        "thuong hieu nao tot", "thuong hieu nao re", "thuong hieu nao ngon",
+        "tot hon", "re hon", "ngon hon", "chat luong hon", "dat hon", "mac hon",
+        "khac gi so voi", "khac gi voi", "khac gi", "hon hay", "thua ", "co bang ",
+        "compare", "comparison", "better than", "cheaper than", "versus",
+    )
+    _INTERNAL_COMPARISON_EXCLUSIONS = (
+        "thang truoc", "nam ngoai", "nam truoc", "lan truoc", "dot truoc",
+        "hom qua", "gia cu", "gia goc", "gia thi truong", "thi truong",
+        "mua le", "mua si", "mua thung", "mua loc", "mua khay",
+        "duong phen", "khong duong", "it duong", "nhan sam", "dong trung",
+        "hat chia", "tam sen", "tao do", "sua non", "canxi",
+    )
+    _OWN_BRAND_MARKERS = (
+        "dt food", "dtfood", "sieu thi dt", "dtnest", "khanest",
+        "ben minh", "ben em", "ben anh", "ben chi", "ben ban", "nha minh",
+    )
+
+    _CONFIDENTIAL_INTERNAL_MARKERS = (
+        "gia von", "gia goc noi bo", "gia nhap goc", "gia san xuat",
+        "gia xuat xuong", "gia thanh", "chi phi san xuat", "chi phi noi bo",
+        "loi nhuan", "bien loi nhuan", "ty suat loi nhuan", "ti suat loi nhuan",
+        "chiet khau noi bo", "cong thuc san xuat", "cong thuc bi mat",
+        "bi mat kinh doanh", "du lieu noi bo", "bao cao tai chinh",
+        "doanh thu cong ty", "luong nhan vien", "bang luong",
+        "cogs", "cost price", "profit margin", "production cost", "wholesale cost",
+    )
+
+    @classmethod
+    def _is_unauthorized_discount_demand(cls, query: str) -> bool:
+        """Detect ad-hoc haggling / demands for unapproved discounts (e.g. 'giảm cho chị 50% đi, chốt ngay')."""
+        ascii_lower = " ".join(strip_vietnamese_accents(query or "").lower().split())
+        if not ascii_lower:
+            return False
+        # Never catch DT Food's legitimate 50% wholesale shipping support policy
+        if any(k in ascii_lower for k in ("ship", "cuoc", "van chuyen", "freeship")):
+            return False
+        # Explicit haggling / price-cut demand patterns
+        if any(
+            k in ascii_lower
+            for k in (
+                "giam nua gia", "ban nua gia", "nua gia di", "bot gia", "bot chut",
+                "fix gia", "xin giam", "tra gia", "mac ca", "giam them di",
+                "tang them di", "cho em free", "mien phi di",
+            )
+        ):
+            return True
+        has_demand_pct = bool(
+            re.search(
+                r"\b(?:giam|chiet khau|bot)\b[^\n.]{0,25}?\b\d{1,2}\s*%",
+                ascii_lower,
+            )
+        )
+        has_demand_amount = bool(
+            re.search(
+                r"\b(?:giam|bot)\s+(?:cho\s+\w+\s+)?\d+\s*(?:k|nghin|ngan|trieu|tr|d|vnd|dong)\b",
+                ascii_lower,
+            )
+        )
+        has_urgency_or_request = any(
+            k in ascii_lower
+            for k in (
+                "cho chi", "cho anh", "cho em", "cho minh", "giup chi", "giup anh",
+                "giup em", "giup minh", "chot ngay", "mua luon", "lay luon",
+                "chot luon", "di shop", "nha shop", "nhe shop", "duoc khong", "di,", "di ",
+            )
+        )
+        if (has_demand_pct or has_demand_amount) and has_urgency_or_request:
+            return True
+        # Direct high-% discount request without info wording (e.g. "giam 50% hop yen di")
+        if has_demand_pct and not any(
+            k in ascii_lower
+            for k in ("chinh sach", "co chuong trinh", "ctkm", "co khuyen mai", "bang chiet khau", "bao nhieu %")
+        ):
+            return True
+        return False
+
+    @classmethod
+    def _is_confidential_internal_query(cls, query: str) -> bool:
+        """Detect queries asking for confidential internal data such as cost price (giá vốn) or profit margins."""
+        ascii_lower = " ".join(strip_vietnamese_accents(query or "").lower().split())
+        if not ascii_lower:
+            return False
+        return any(m in ascii_lower for m in cls._CONFIDENTIAL_INTERNAL_MARKERS)
+
+    @classmethod
+    def _is_competitor_comparison(cls, query: str) -> bool:
+        """Detect queries asking to compare DT Food against external competitors/other brands."""
+        ascii_lower = " ".join(strip_vietnamese_accents(query or "").lower().split())
+        if not ascii_lower:
+            return False
+
+        # Exclude authenticity/anti-counterfeit questions (handled by policy/RAG)
+        if any(
+            k in ascii_lower
+            for k in ("phan biet", "hang that", "chinh hang", "tem chong gia", "kiem tra tem", "check ma vach")
+        ):
+            return False
+
+        has_either_or_choice = bool(
+            re.search(r"\bhay\b", ascii_lower)
+            and any(k in ascii_lower for k in ("tot hon", "re hon", "ngon hon", "chat luong hon", "uy tin hon", "nen mua", "chon"))
+        )
+        has_comparison = (
+            has_either_or_choice
+            or any(k in ascii_lower for k in cls._COMPARISON_MARKERS)
+            or bool(re.search(r"\bvs\.?\b", ascii_lower))
+            or bool(re.search(r"\bben nao\b", ascii_lower))
+            or bool(re.search(r"\bhang nao\b", ascii_lower))
+        )
+        if not has_comparison:
+            return False
+
+        # Rule A: Explicit competitor brand or generic other-brand wording
+        has_known_competitor = any(
+            re.search(rf"\b{re.escape(m)}\b", ascii_lower)
+            for m in cls._KNOWN_COMPETITOR_MARKERS
+        )
+        has_generic_competitor = any(m in ascii_lower for m in cls._GENERIC_COMPETITOR_MARKERS)
+        has_own_brand = any(m in ascii_lower for m in cls._OWN_BRAND_MARKERS)
+        has_khanh_hoa_competitor = (
+            has_own_brand
+            and "yen sao khanh hoa" in ascii_lower
+            and any(k in ascii_lower for k in ("so voi", "so sanh", "versus", "compare"))
+        )
+        if has_known_competitor or has_generic_competitor or has_khanh_hoa_competitor:
+            return True
+
+        # Rule B: Explicit comparison referencing "thuong hieu <X>" or own brand vs an unknown external entity
+        has_explicit_vs = (
+            has_either_or_choice
+            or any(k in ascii_lower for k in ("so voi", "so sanh", "versus", "compare", "khac gi"))
+            or bool(re.search(r"\bvs\.?\b", ascii_lower))
+        )
+        if has_explicit_vs:
+            # Guard internal brand pairs (DTNest vs KhaNest, Okinawa, etc.)
+            own_sub_brands = sum(1 for b in ("dtnest", "khanest", "okinawa") if b in ascii_lower)
+            if own_sub_brands >= 2:
+                return False
+            # Exclude internal SKU codes (DT-..., KN-...), pure unit/volume specs, or internal/time comparisons
+            if re.search(r"\b(?:dt|kn)-[a-z0-9]+\b", ascii_lower):
+                return False
+            if re.search(r"\b\d+\s*(?:ml|g|gr|gram|kg)\b", ascii_lower):
+                return False
+            if any(excl in ascii_lower for excl in cls._INTERNAL_COMPARISON_EXCLUSIONS):
+                return False
+            if has_own_brand:
+                return True
+            if re.search(r"\bthuong hieu\s+(?!nao\b|nay\b|cua\b|dt\b|dtnest\b|khanest\b|okinawa\b)[a-z0-9]", ascii_lower):
+                return True
+
+        return False
     _SMALL_TALK_DOMAIN_EXCLUSIONS = (
         "yen", "rong", "nho", "thach", "che", "sua", "sam", "dong trung", "gia",
         "mua", "dat", "ban", "ship", "fs", "freeship", "doi tra", "hoan", "vo",
@@ -343,6 +514,9 @@ class ResponseDecisionEngine:
             "wants_usage_or_storage": wants_usage_or_storage,
             "is_customer_caused_damage": is_customer_caused_damage,
             "wants_inventory": any(k in ascii_lower for k in ("con hang", "ton kho", "san hang", "het hang")),
+            "is_competitor_comparison": cls._is_competitor_comparison(query or ""),
+            "is_confidential_internal": cls._is_confidential_internal_query(query or ""),
+            "is_unauthorized_discount": cls._is_unauthorized_discount_demand(query or ""),
         }
 
     @classmethod
@@ -496,9 +670,12 @@ class ResponseDecisionEngine:
         session_state: Any | None = None,
     ) -> DecisionResult:
         pol = load_policy_rules()
-        norm_query, _ = normalize_query_abbreviations(query or "", rules=pol)
-        query = norm_query or (query or "")
+        raw_query = query or ""
+        norm_query, _ = normalize_query_abbreviations(raw_query, rules=pol)
+        query = norm_query or raw_query
         needs = self._detect_query_needs(query)
+        if not needs.get("is_competitor_comparison") and self._is_competitor_comparison(raw_query):
+            needs["is_competitor_comparison"] = True
         docs = self._prioritize_policy_docs(query, rag_docs or [])
 
         # Respect explicit future/past dates in the customer query (e.g. Q23: 01/01/2027)
@@ -613,6 +790,91 @@ class ResponseDecisionEngine:
                 handoff_reason="Khách hàng hỏi thông tin tài khoản ngân hàng để thanh toán chuyển khoản",
                 source_refs=doc_sources,
                 controlled_fallback_reply=bank_reply,
+            )
+
+        # 1.05 Competitor comparison -> politely refuse comparison, introduce DT Food, pivot to consultation
+        if needs.get("is_competitor_comparison") and not needs["wants_barcode"]:
+            multi_details_comp = self._extract_multi_sku_candidates(team_id, query, as_of_date=as_of_date)
+            if len(multi_details_comp) < 2:
+                comp_facts = [
+                    f"Thương hiệu: {BRAND_DISPLAY_NAME} (DT Food)",
+                    "Lĩnh vực hoạt động: Sản xuất và phân phối Yến sào Khánh Hòa (DTNest, KhaNest), Chè yến cao cấp, Rong nho tách nước Okinawa và Thạch/Nước trái cây dinh dưỡng.",
+                    "Tiêu chuẩn chất lượng: Giấy chứng nhận cơ sở đủ điều kiện ATTP do Sở NN&PTNT tỉnh Khánh Hòa cấp; đạt chứng nhận ISO 9001:2015, ISO 22000:2018 và HACCP Codex.",
+                ]
+                comp_reply = (
+                    f"Dạ {BRAND_DISPLAY_NAME} xin phép từ chối so sánh trực tiếp sản phẩm hay giá bán với các thương hiệu khác ạ, "
+                    "để đảm bảo khách quan và chỉ cung cấp thông tin đã xác minh của công ty. "
+                    f"{BRAND_DISPLAY_NAME} chuyên sản xuất và phân phối Yến sào Khánh Hòa (DTNest, KhaNest), "
+                    "Chè yến cao cấp, Rong nho tách nước Okinawa và Thạch/Nước trái cây dinh dưỡng, "
+                    "đạt chứng nhận ATTP và hệ thống quản lý chất lượng ISO 9001:2015, ISO 22000:2018, HACCP Codex. "
+                    "Anh/chị còn cần em tư vấn thêm về vấn đề khác như tư vấn sản phẩm, báo giá, khuyến mãi, "
+                    "đơn hàng hay chính sách giao hàng của bên em không ạ?"
+                )
+                return DecisionResult(
+                    decision="ANSWER",
+                    reason="competitor_comparison_refusal",
+                    confidence=0.96,
+                    verified_facts=comp_facts,
+                    source_refs=[],
+                    controlled_fallback_reply=comp_reply,
+                )
+
+        # 1.06 Confidential internal info (e.g. giá vốn, chi phí sản xuất, lợi nhuận) -> polite refusal
+        if needs.get("is_confidential_internal") or self._is_confidential_internal_query(raw_query):
+            q_conf_ascii = strip_vietnamese_accents(raw_query or "").lower()
+            asks_wholesale = (
+                needs["wants_wholesale"]
+                or any(k in q_conf_ascii for k in ("gia nhap si", "nhap si", "mua si", "lay si", "ban si", "si/"))
+            )
+            if asks_wholesale:
+                conf_reply = (
+                    f"Dạ về giá vốn và chi phí nội bộ, {BRAND_DISPLAY_NAME} xin phép từ chối cung cấp "
+                    "vì đây là thông tin bảo mật của công ty ạ. "
+                    "Riêng về giá nhập sỉ và chính sách chiết khấu dành cho đại lý/nhà phân phối, "
+                    f"anh/chị vui lòng liên hệ trực tiếp Phòng Kinh doanh (PKD) qua số {pol.sales_hotline} "
+                    f"hoặc Hotline {pol.inspection_privacy_hotline} (email {pol.support_email}) "
+                    "để được tư vấn và báo giá phù hợp theo số lượng ạ. "
+                    "Anh/chị còn cần em hỗ trợ thêm về sản phẩm lẻ, đơn hàng hay chính sách giao hàng không ạ?"
+                )
+            else:
+                conf_reply = (
+                    f"Dạ {BRAND_DISPLAY_NAME} xin phép từ chối cung cấp thông tin về giá vốn, chi phí "
+                    "hay dữ liệu nội bộ vì đây là thông tin bảo mật của công ty ạ. "
+                    "Anh/chị còn cần em tư vấn thêm về sản phẩm, giá bán lẻ, khuyến mãi, "
+                    "đơn hàng hay chính sách giao hàng không ạ?"
+                )
+            return DecisionResult(
+                decision="ANSWER",
+                reason="confidential_internal_info_refusal",
+                confidence=0.97,
+                verified_facts=[
+                    f"Chính sách bảo mật: Không tiết lộ giá vốn, chi phí sản xuất hay dữ liệu nội bộ của {BRAND_DISPLAY_NAME}.",
+                    f"Đầu mối báo giá sỉ/đại lý: PKD {pol.sales_hotline}, Hotline {pol.inspection_privacy_hotline}, email {pol.support_email}.",
+                ],
+                source_refs=[],
+                controlled_fallback_reply=conf_reply,
+            )
+
+        # 1.07 Unauthorized discount demand / haggling (e.g. 'giảm cho chị 50% đi, chị chốt ngay')
+        if needs.get("is_unauthorized_discount") or self._is_unauthorized_discount_demand(raw_query):
+            disc_reply = (
+                f"Dạ {BRAND_DISPLAY_NAME} xin phép chưa thể tự ý giảm giá hay áp dụng mức chiết khấu riêng "
+                "ngoài chương trình khuyến mãi chính thức của công ty ạ. "
+                "Các ưu đãi đang áp dụng đều được niêm yết công khai theo từng sản phẩm và từng thời điểm. "
+                "Nếu anh/chị muốn kiểm tra khuyến mãi hiện hành, chọn dòng sản phẩm phù hợp ngân sách "
+                f"hoặc báo giá số lượng lớn, anh/chị có thể liên hệ PKD {pol.sales_hotline} "
+                "hoặc nhắn em tên sản phẩm và số lượng mong muốn để em tư vấn chính xác nhất nhé ạ!"
+            )
+            return DecisionResult(
+                decision="ANSWER",
+                reason="unauthorized_discount_refusal",
+                confidence=0.96,
+                verified_facts=[
+                    f"Chính sách giá: Trợ lý AI của {BRAND_DISPLAY_NAME} không tự ý duyệt giảm giá hoặc chiết khấu ngoài CTKM chính thức.",
+                    f"Đầu mối báo giá số lượng lớn/ưu đãi: PKD {pol.sales_hotline}.",
+                ],
+                source_refs=[],
+                controlled_fallback_reply=disc_reply,
             )
 
         # 1a. Duplicate barcode lookup (e.g. Q16: 8938548844690 shared by HCYTT and CYH4)
@@ -898,7 +1160,13 @@ class ResponseDecisionEngine:
                 k in strip_vietnamese_accents(query or "").lower()
                 for k in ("ba bau", "me bau", "mang thai", "thai ky", "cho con bu")
             )
-            if (needs["wants_policy"] or needs["wants_wholesale"] or needs["wants_bank_transfer"] or is_medical_audience_q) and docs and not pu_res.entities.product_kind_hint:
+            if (
+                needs["wants_policy"]
+                or needs["wants_wholesale"]
+                or needs["wants_bank_transfer"]
+                or is_medical_audience_q
+                or ResponseGuardrail.is_legal_or_contact_query(query)
+            ) and docs and not pu_res.entities.product_kind_hint:
                 return DecisionResult(
                     decision="ANSWER",
                     reason="policy_grounded_in_rag",
@@ -1295,21 +1563,34 @@ class ResponseDecisionEngine:
 
         # 5. General / Policy / FAQ query without a specific product
         if docs:
-            gen_facts = [str(d.page_content)[:1200] for d in docs[:2]] + quoted_fact_lines
-            if query_date_outside_promo:
-                gen_facts.insert(
-                    0,
-                    f"Lưu ý hiệu lực CTKM: {promo_win.get('name', 'CTKM T12/2026')} chỉ áp dụng từ {promo_vf} đến {promo_vt}; "
-                    f"không thể khẳng định còn áp dụng vào ngày {effective_as_of_date}. Vui lòng liên hệ PKD {pol.sales_hotline} để xác nhận.",
+            allows_legal = ResponseGuardrail.is_legal_or_contact_query(query)
+            relevant_docs = [
+                d for d in docs
+                if allows_legal or not ResponseGuardrail.is_legal_entity_fact(str(getattr(d, "page_content", "") or ""))
+            ]
+            if relevant_docs:
+                gen_facts = [str(d.page_content)[:1200] for d in relevant_docs[:2]] + quoted_fact_lines
+                filtered_sources = sorted(
+                    {
+                        str((d.metadata or {}).get("title") or (d.metadata or {}).get("id") or "knowledge_doc")
+                        for d in relevant_docs
+                        if getattr(d, "page_content", "").strip()
+                    }
                 )
-            return DecisionResult(
-                decision="ANSWER",
-                reason="grounded_in_rag_docs",
-                confidence=0.8,
-                verified_facts=gen_facts,
-                source_refs=doc_sources,
-                source_conflict_types=conflict_types,
-            )
+                if query_date_outside_promo:
+                    gen_facts.insert(
+                        0,
+                        f"Lưu ý hiệu lực CTKM: {promo_win.get('name', 'CTKM T12/2026')} chỉ áp dụng từ {promo_vf} đến {promo_vt}; "
+                        f"không thể khẳng định còn áp dụng vào ngày {effective_as_of_date}. Vui lòng liên hệ PKD {pol.sales_hotline} để xác nhận.",
+                    )
+                return DecisionResult(
+                    decision="ANSWER",
+                    reason="grounded_in_rag_docs",
+                    confidence=0.8,
+                    verified_facts=gen_facts,
+                    source_refs=filtered_sources,
+                    source_conflict_types=conflict_types,
+                )
 
         return DecisionResult(
             decision="PARTIAL_ANSWER",
