@@ -72,10 +72,22 @@ class ResponseGuardrail:
         "chi ap dung cung ma",
         "khong ap dung khac ma",
         "khong duoc cong don",
+        "khong the giam",
+        "chua the giam",
+        "khong tu y giam",
+        "chua the tu y giam",
+        "tu choi giam",
+        "khong the ap dung",
+        "chua the ap dung",
+        "ngoai ctkm",
+        "ngoai chuong trinh khuyen mai",
     )
     _NON_OFFER_PROMO_PHRASES = (
         "tin nhan khuyen mai",
         "thong tin khuyen mai",
+        "kiem tra uu dai",
+        "kiem tra khuyen mai",
+        "kiem tra ctkm",
         "huy nhan tin",
         "khong muon nhan tin",
         "phe duyet ctkm",
@@ -95,6 +107,11 @@ class ResponseGuardrail:
         "em se tra cuu",
         "de em kiem tra lai",
         "xin phep kiem tra lai",
+        "em kiem tra lai thong tin",
+        "em se kiem tra lai",
+        "cho em kiem tra lai",
+        "kiem tra lai thong tin anh/chi vua cung cap",
+        "truoc khi chot don nhe",
     )
     _VI_FUNCTION_WORDS = {
         "da", "em", "anh", "chi", "quy", "khach", "san", "pham", "gia",
@@ -231,7 +248,7 @@ class ResponseGuardrail:
             r"chua(?:\s+the|\s+co|\s+ap\s+dung|\s+duoc)?|"
             r"tu\s+choi|xin\s+phep\s+tu\s+choi)\b"
         )
-        for m in re.finditer(r"(?:giam|chiet khau|uu dai)[^\n.]{0,20}?(\d{1,2})\s*%", ascii_lower):
+        for m in re.finditer(r"(?:giam|chiet khau|uu dai)[^\n.]{0,20}?(\d{1,3})\s*%", ascii_lower):
             pct = m.group(1)
             prefix_seg = ascii_lower[max(0, m.start() - 48) : m.start()]
             # Restrict negation check to the current sentence/clause
@@ -953,13 +970,36 @@ class ResponseGuardrail:
             violations.append("FALSE_HUMAN_ACCEPTANCE")
             reasons.append("Không được khẳng định nhân viên đã tiếp nhận khi chưa có xác nhận.")
 
-        # Block dead-end holding filler messages when verified facts or controlled clarification already exist
+        # Never promise "đã chuyển nhân viên" on non-handoff refusal turns
         if (
-            (decision.verified_facts or decision.controlled_fallback_reply)
-            and any(m in ascii_lower for m in cls._HOLDING_FILLER_MARKERS)
+            decision.reason in {
+                "competitor_comparison_refusal",
+                "confidential_internal_info_refusal",
+                "unauthorized_discount_refusal",
+            }
+            and any(
+                p in ascii_lower
+                for p in (
+                    "da chuyen cho nhan vien",
+                    "chuyen cho nhan vien ho tro",
+                    "da chuyen tiep cho nhan vien",
+                    "da ghi nhan va chuyen cho nhan vien",
+                )
+            )
+        ):
+            violations.append("FALSE_HANDOFF_CLAIM")
+            reasons.append("Không được tự báo đã chuyển nhân viên ở câu từ chối chính sách.")
+
+        # Block dead-end holding filler messages when verified facts or controlled clarification already exist,
+        # or when the entire reply is just a short holding sentence with no actionable information.
+        has_holding_filler = any(m in ascii_lower for m in cls._HOLDING_FILLER_MARKERS)
+        is_short_holding_only = has_holding_filler and len(ascii_lower) <= 140 and "?" not in text
+        if (
+            has_holding_filler
+            and (decision.verified_facts or decision.controlled_fallback_reply or is_short_holding_only)
         ):
             violations.append("EMPTY_HOLDING_FILLER")
-            reasons.append("Không trả lời câu chờ 'xin phép tra cứu' khi đã có dữ liệu xác minh.")
+            reasons.append("Không trả lời câu chờ 'xin phép tra cứu/kiểm tra lại' khi cần phản hồi trực tiếp thông tin xác minh.")
 
         # Block dead-end "no data" refusal on ASK_CLARIFICATION when verified product candidates/prices exist
         if (

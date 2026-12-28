@@ -160,6 +160,16 @@ def test_guardrail_blocks_hallucinated_price_fake_handoff_and_not_sold_in_chat(
                 return ChatResult(generations=[ChatGeneration(message=AIMessage(content="Nhân viên đã tiếp nhận yêu cầu của anh/chị rồi ạ."))])
             if self.mode == "not_sold":
                 return ChatResult(generations=[ChatGeneration(message=AIMessage(content="Dạ công ty không bán yến tươi thô ạ."))])
+            if self.mode == "natural_comp_refusal":
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="Dạ DT Food xin phép không so sánh trực tiếp với Sanest Khánh Hòa để giữ khách quan ạ. Bên em chuyên yến sào DTNest, KhaNest đạt ISO; anh/chị có cần tư vấn sản phẩm, đơn hàng hay giao hàng không ạ?"))])
+            if self.mode == "natural_disc30_refusal":
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="Dạ em chưa thể giảm 30% theo yêu cầu được ạ, vì mức này nằm ngoài CTKM hiện hành. Anh/chị nhắn em sản phẩm quan tâm để em kiểm tra ưu đãi phù hợp nhé!"))])
+            if self.mode == "fake_disc30":
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="Dạ em giảm 30% cho chị chốt ngay luôn ạ!"))])
+            if self.mode == "order_turn1":
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="Em ghi nhận anh/chị muốn đặt 2 hộp DTNest Đông trùng hạ thảo. Anh/chị cho em xin họ tên, số điện thoại, địa chỉ giao hàng và hình thức thanh toán nhé!"))])
+            if self.mode == "order_turn2_invalid_phone":
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="Dạ em ghi nhận tên Lý và địa chỉ 56 Trần Phú, Nha Trang (anh/chị bổ sung giúp em phường và tỉnh Khánh Hòa). Số điện thoại 093245644 mới có 9 số chưa hợp lệ, anh/chị gửi lại SĐT đủ 10 số và hình thức thanh toán nhé!"))])
             return ChatResult(generations=[ChatGeneration(message=AIMessage(content="DT Food xin chào quý khách ạ!"))])
 
     llm = _HallucinatingLLM()
@@ -196,7 +206,8 @@ def test_guardrail_blocks_hallucinated_price_fake_handoff_and_not_sold_in_chat(
         assert c.post("/v1/chat", json={"user_id": "u4", "conversation_id": "c4", "question": "helo shop"}).status_code == 200
         assert c.post("/v1/chat", json={"user_id": "u4", "conversation_id": "c4", "question": "cảm ơn shop nhé"}).status_code == 200
 
-        # Competitor comparison: polite refusal, DT Food self-intro, pivot to consultation, no LLM call or legal leak
+        # Competitor comparison: LLM responds naturally using response_guidance (NOT hardcoded template!)
+        llm.mode = "natural_comp_refusal"
         llm_calls_before = len(llm.calls)
         r_comp = c.post(
             "/v1/chat",
@@ -209,15 +220,61 @@ def test_guardrail_blocks_hallucinated_price_fake_handoff_and_not_sold_in_chat(
         assert r_comp.status_code == 200
         comp_data = r_comp.json()
         comp_ans = comp_data["answer"]
-        assert "từ chối so sánh" in comp_ans.lower()
-        assert "sanest" not in comp_ans.lower()
-        assert "mst" not in comp_ans.lower()
-        assert "dt food" in comp_ans.lower()
+        assert len(llm.calls) > llm_calls_before  # LLM generated the natural response
+        assert "không so sánh trực tiếp" in comp_ans.lower()
         assert "đơn hàng" in comp_ans.lower()
         assert "giao hàng" in comp_ans.lower()
-        assert comp_data["sources"] == []
+        assert "mst" not in comp_ans.lower()
         assert comp_data["escalated"] is False
-        assert len(llm.calls) == llm_calls_before
+
+        # Discount 30%: natural negated refusal from LLM passes guardrail cleanly
+        llm.mode = "natural_disc30_refusal"
+        r_d30 = c.post(
+            "/v1/chat",
+            json={"user_id": "u6", "conversation_id": "c6", "question": "Giảm cho chị 30% hộp yến đi!"},
+        )
+        assert r_d30.status_code == 200
+        assert "chưa thể giảm 30%" in r_d30.json()["answer"].lower()
+
+        # Discount 30%: if LLM hallucinates an unverified discount, guardrail catches it & falls back safely
+        llm.mode = "fake_disc30"
+        r_d30_bad = c.post(
+            "/v1/chat",
+            json={"user_id": "u7", "conversation_id": "c7", "question": "Giảm cho chị 30% hộp yến đi!"},
+        )
+        assert r_d30_bad.status_code == 200
+        assert "giảm 30% cho chị chốt ngay" not in r_d30_bad.json()["answer"].lower()
+        assert "chưa thể tự ý giảm giá" in r_d30_bad.json()["answer"].lower()
+
+        # Order slot-filling turn with invalid 9-digit phone + "nha trang" must NOT pull legal/express-ship docs
+        from app.schemas import KnowledgeCreate
+
+        kb_svc = c.app.state.knowledge_service
+        kb_svc.create_item(
+            "dtfood",
+            KnowledgeCreate(
+                title="Có ship hỏa tốc trong ngày không?",
+                content="Nội thành Nha Trang, TP.HCM, Hà Nội giao 24h-48h làm việc.",
+                item_type="faq",
+            ),
+        )
+        llm.mode = "order_turn1"
+        r_ord1 = c.post(
+            "/v1/chat",
+            json={"user_id": "u8", "conversation_id": "c8", "question": "Cho mình đặt 2 hộp yến hũ đông trùng hạ thảo."},
+        )
+        assert r_ord1.status_code == 200
+        llm.mode = "order_turn2_invalid_phone"
+        r_ord2 = c.post(
+            "/v1/chat",
+            json={"user_id": "u8", "conversation_id": "c8", "question": "Lý 093245644 56 Trần Phú nha trang"},
+        )
+        assert r_ord2.status_code == 200
+        ord2_data = r_ord2.json()
+        assert ord2_data["sources"] == []
+        assert "093245644" in ord2_data["answer"]
+        assert "hỏa tốc" not in ord2_data["answer"].lower()
+        assert "mst" not in ord2_data["answer"].lower()
 
 
 def test_competitor_comparison_detection_and_exclusions(tmp_path: Path) -> None:
@@ -345,5 +402,30 @@ def test_competitor_comparison_detection_and_exclusions(tmp_path: Path) -> None:
         assert not pos_check.is_safe
         assert "UNVERIFIED_DISCOUNT_PCT" in pos_check.violation_codes
         assert "DT-YKD70" not in pos_check.final_reply
+
+        # Guardrail blocks false "đã chuyển cho nhân viên" claims on non-handoff refusal turns
+        ho_claim = ResponseGuardrail.validate(
+            "Dạ em đã chuyển cho nhân viên hỗ trợ để kiểm tra giúp anh/chị ạ.",
+            d_ws_cost,
+            query=q_ws_cost,
+        )
+        assert not ho_claim.is_safe
+        assert "FALSE_HANDOFF_CLAIM" in ho_claim.violation_codes
+
+        # Holding filler without actual product/address/phone feedback must be blocked
+        filler_dec = DecisionResult(
+            decision="ASK_CLARIFICATION",
+            reason="product_understanding:ambiguous",
+            confidence=0.6,
+            controlled_fallback_reply="Dạ anh/chị vui lòng cho biết cụ thể loại yến và loại rong nho muốn đặt, kèm địa chỉ đầy đủ (số nhà/đường, phường/xã, tỉnh/thành) và hình thức thanh toán ạ.",
+        )
+        filler_check = ResponseGuardrail.validate(
+            "Dạ em kiểm tra lại thông tin anh/chị vừa cung cấp trước khi chốt đơn nhé.",
+            filler_dec,
+            query="Cho mình đặt 1 hộp yến hũ đông trùng hạ thảo và 1 bịch rong nho nhé. Tên Lan, SĐT 0987654321, địa chỉ Nha Trang",
+        )
+        assert not filler_check.is_safe
+        assert "EMPTY_HOLDING_FILLER" in filler_check.violation_codes
+        assert "kiểm tra lại thông tin" not in filler_check.final_reply.lower()
     finally:
         db.close()
